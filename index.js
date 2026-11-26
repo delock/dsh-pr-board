@@ -177,23 +177,58 @@ async function ghIssueDetails(owner, name, numbers) {
 
 async function ghAliasedDetails(owner, name, numbers, field, fields) {
   const out = [];
-  for (let i = 0; i < numbers.length; i += 25) {
-    const chunk = numbers.slice(i, i + 25);
+  out.failedNumbers = [];
+  out.warnings = [];
+  const queryChunk = async (chunk, retry) => {
     const alias = chunk.map((n, j) => `p${j}: ${field}(number:${n}){` + fields + "}").join("\n");
     const query = "query($o:String!,$n:String!){repository(owner:$o,name:$n){" + alias + "}}";
     const r = await gh(["api", "graphql", "-f", `query=${query}`, "-F", `o=${owner}`, "-F", `n=${name}`], 60000);
-    if (!r.ok) throw new Error("graphql failed: " + ghError(r));
     let data;
-    try {
-      data = JSON.parse(r.stdout);
-    } catch (e) {
-      throw new Error("failed to parse graphql output");
+    try { data = JSON.parse(r.stdout); } catch (e) {
+      throw new Error(r.ok ? "failed to parse graphql output" : "graphql failed: " + ghError(r));
     }
-    if (data.errors) throw new Error("graphql error: " + JSON.stringify(data.errors).slice(0, 200));
+    const errors = Array.isArray(data.errors) ? data.errors : [];
     const repo = data.data && data.data.repository;
-    for (let j = 0; j < chunk.length; j++) if (repo && repo["p" + j]) out.push(repo["p" + j]);
+    // gh exits nonzero even when GitHub returned usable data alongside an
+    // INTERNAL error in one alias (e.g. a broken review node). Never classify
+    // that alias from an incomplete timeline, but do keep its healthy peers.
+    const affected = new Map();
+    for (const e of errors) {
+      const path = e.path;
+      const match = Array.isArray(path) && path[0] === "repository" && /^p(\d+)$/.exec(path[1]);
+      if (!match || Number(match[1]) >= chunk.length) throw new Error("graphql error: " + JSON.stringify(errors).slice(0, 300));
+      const j = Number(match[1]);
+      if (!affected.has(j)) affected.set(j, []);
+      affected.get(j).push(e);
+    }
+    if (!repo || (!r.ok && !errors.length)) throw new Error("graphql failed: " + ghError(r));
+    for (let j = 0; j < chunk.length; j++) {
+      if (!affected.has(j) && repo["p" + j]) { out.push(repo["p" + j]); continue; }
+      const aliasErrors = affected.get(j) || [];
+      if (aliasErrors.length && retry && aliasErrors.every((e) => e.type === "INTERNAL")) {
+        // Retry only the affected PR once: don't repeat the entire batch or
+        // create an unbounded loop for a persistent upstream node failure.
+        try { await queryChunk([chunk[j]], false); continue; } catch (e) {
+          out.warnings.push(String(e.message || e));
+        }
+      }
+      out.failedNumbers.push(chunk[j]);
+      out.warnings.push(`${field} #${chunk[j]} details unavailable` + (aliasErrors.length ? ": " + aliasErrors[0].message : ""));
+    }
+  };
+  for (let i = 0; i < numbers.length; i += 25) {
+    const chunk = numbers.slice(i, i + 25);
+    try { await queryChunk(chunk, true); } catch (e) {
+      out.failedNumbers.push(...chunk);
+      out.warnings.push(String(e.message || e));
+    }
   }
   return out;
+}
+
+function detailWarning(...lists) {
+  const warnings = lists.flatMap((list) => list.warnings || []);
+  return warnings.length ? "Partial update — " + [...new Set(warnings)].join("; ").slice(0, 600) : "";
 }
 
 const DETAIL_FIELDS = [
@@ -520,7 +555,7 @@ async function collect(repo, me, days) {
     .map((p) => card(p, { state: "merged", reason: "" }, { when: p.closedAt, whenTs: ts(p.closedAt) }));
 
   // Involved open PRs: fetch decision details via GraphQL
-  const numbers = [...involvedMap.keys()];
+  const numbers = [...involvedMap.values()].filter((p) => active(p.updatedAt)).map((p) => p.number);
   const details = numbers.length ? await ghDetails(owner, name, numbers) : [];
   const detailMap = new Map(details.map((d) => [d.number, d]));
 
@@ -564,7 +599,7 @@ async function collect(repo, me, days) {
   for (const i of [...issAssigned, ...issMentioned, ...issCommented]) issueMap.set(i.number, i);
 
   const issueCols = { waiting_me: [], waiting_reporter: [], closed_recent: [] };
-  const issueNumbers = [...issueMap.keys()];
+  const issueNumbers = [...issueMap.values()].filter((p) => active(p.updatedAt)).map((p) => p.number);
   const issueDetails = issueNumbers.length ? await ghIssueDetails(owner, name, issueNumbers) : [];
   const issueDetailMap = new Map(issueDetails.map((d) => [d.number, d]));
   for (const num of issueNumbers) {
@@ -607,6 +642,8 @@ async function collect(repo, me, days) {
       closed_recent: issueCols.closed_recent.length,
     },
     issueColumns: issueCols,
+    warning: detailWarning(details, issueDetails),
+    incomplete: { pr: details.failedNumbers || [], issue: issueDetails.failedNumbers || [] },
   };
 }
 
@@ -684,6 +721,26 @@ function loadingPayload(key) {
   return { ok: false, loading: true, refreshing: true, progress: { done: p.done, total: p.total }, error: LOADING_MSG };
 }
 
+function retainIncompleteCards(next, previous) {
+  for (const [kind, columnsKey, countsKey, keys] of [
+    ["pr", "columns", "counts", ["waiting_me", "waiting_author", "ready_merge"]],
+    ["issue", "issueColumns", "issueCounts", ["waiting_me", "waiting_reporter"]],
+  ]) {
+    const missing = new Set(next.incomplete[kind] || []);
+    if (!missing.size) continue;
+    const oldCols = previous[columnsKey] || {};
+    const newCols = next[columnsKey];
+    for (const key of keys) {
+      const seen = new Set(newCols[key].map((c) => c.number));
+      for (const c of oldCols[key] || []) if (missing.has(c.number) && !seen.has(c.number)) {
+        newCols[key].push({ ...c, stale: true }); seen.add(c.number);
+      }
+      newCols[key].sort((a, b) => b.whenTs - a.whenTs);
+      next[countsKey][key] = newCols[key].length;
+    }
+  }
+}
+
 function rollingRefresh(cache, key, minAge, collect) {
   const hit = cache.get(key);
   if (hit) {
@@ -700,7 +757,16 @@ function rollingRefresh(cache, key, minAge, collect) {
   progressKey = null;
   entry.promise = started
     .catch((e) => ({ ok: false, error: String((e && e.message) || e) }))
-    .then((v) => { entry.at = Date.now(); entry.refreshing = false; entry.stale = null; v.refreshing = false; v.progress = null; progressReg.delete(key); saveSnapshot(); return v; });
+    .then(async (v) => {
+      // A broken detail node must not freeze Inbox. Retain known classifications
+      // only for failed PR/issue numbers; healthy cards and Inbox remain fresh.
+      if (v.ok && v.incomplete && entry.stale) {
+        const previous = await entry.stale;
+        if (previous.ok) retainIncompleteCards(v, previous);
+      }
+      entry.at = Date.now(); entry.refreshing = false; entry.stale = null;
+      v.refreshing = false; v.progress = null; progressReg.delete(key); saveSnapshot(); return v;
+    });
   cache.set(key, entry);
   if (entry.stale) return entry.stale.then((o) => ((o.refreshing = true), (o.progress = null), o));
   return Promise.race([
@@ -728,7 +794,7 @@ async function boardDataMulti(repos, me, fresh, days) {
         try {
           const d = await boardData(repo, me, fresh, days);
           if (!d.ok) return { repo, ok: false, error: d.error, loading: !!d.loading, refreshing: !!d.refreshing, progress: d.progress || null };
-          return { repo, ok: true, refreshing: !!d.refreshing, counts: d.counts, columns: d.columns, issueCounts: d.issueCounts, issueColumns: d.issueColumns };
+          return { repo, ok: true, refreshing: !!d.refreshing, generatedAt: d.generatedAt, warning: d.warning || "", counts: d.counts, columns: d.columns, issueCounts: d.issueCounts, issueColumns: d.issueColumns };
         } catch (e) {
           return { repo, ok: false, error: String((e && e.message) || e) };
         }
@@ -777,16 +843,20 @@ async function collectMine(me, days, repos) {
   const byRepo = new Map();
   for (const p of mineOpen) {
     const repo = repoFromUrl(p.url);
-    if (!repo || !inScope(repo)) continue;
+    if (!repo || !inScope(repo) || !active(p.updatedAt)) continue;
     if (!byRepo.has(repo)) byRepo.set(repo, []);
     byRepo.get(repo).push(p.number);
   }
+  const mineWarnings = [];
   const detailLists = await Promise.all(
     [...byRepo.entries()].map(async ([repo, numbers]) => {
       const [owner, name] = repo.split("/");
       try {
-        return (await ghAliasedDetails(owner, name, numbers, "pullRequest", DETAIL_FIELDS)).map((d) => ({ ...d, repo }));
+        const details = await ghAliasedDetails(owner, name, numbers, "pullRequest", DETAIL_FIELDS);
+        if (details.warnings.length) mineWarnings.push(repo + ": " + detailWarning(details));
+        return details.map((d) => ({ ...d, repo }));
       } catch (e) {
+        mineWarnings.push(repo + ": " + String(e.message || e));
         return []; // one repo's details failing must not sink the whole view
       }
     })
@@ -816,6 +886,8 @@ async function collectMine(me, days, repos) {
   cols.waiting_others.sort((a, b) => b.whenTs - a.whenTs);
   return {
     ok: true,
+    generatedAt: new Date().toISOString(),
+    warning: mineWarnings.join("; ").slice(0, 600),
     counts: { waiting_me: cols.waiting_me.length, waiting_others: cols.waiting_others.length, merged: merged.length },
     columns: { ...cols, merged },
   };

@@ -170,6 +170,27 @@ Inbox 列的**列头行**右端、紧跟 "Inbox <n>" 之后有三个分诊控件
 所以这个池子正好**一次** search 请求（和原来 40 条池子一样，不额外多花），
 且不需要 GraphQL 详情调用。
 
+## Update failures / 更新故障
+
+A GraphQL error in one PR's review timeline no longer discards the entire
+repository update. Healthy cards and Inbox still refresh; the affected PR is
+retried once for GitHub internal errors, then reported in a **Partial update**
+warning. If a previous classification exists, it is retained for that PR rather
+than guessing from an incomplete timeline. Dormant PRs/issues are filtered before
+requesting their details.
+
+If a whole refresh fails, the browser keeps its last good cards but marks the
+view **stale** with the error and the actual snapshot time. Data requests time out
+after 30 seconds so a hung connection cannot permanently block future polls.
+
+单个 PR 的 review 时间线出现 GraphQL 错误时，不再丢弃整个仓库的更新：正常卡片与
+Inbox 继续刷新；GitHub 内部错误仅重试受影响的 PR 一次，持续失败则显示
+**Partial update** 警告，有旧分类时保留而不根据残缺时间线猜测。整轮取数失败时
+保留旧卡并显示 **stale**、失败原因和真实快照时间；请求超时后轮询会继续重试。
+
+Run the offline behavioral tests with `npm test` (Node.js, no dependencies or
+GitHub credentials required). · 用 `npm test` 运行离线行为测试，无需额外依赖或 GitHub 登录。
+
 ## Privacy / 隐私
 
 All queries run locally through your own `gh` CLI. No third-party service, no

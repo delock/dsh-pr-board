@@ -1,0 +1,219 @@
+"use strict";
+
+// Exercise the shipped client functions in isolation; no browser or dependency
+// installation required. Run: node --test tests/client-refresh.test.js
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+import { test } from "node:test";
+const source = fs.readFileSync(new URL("../client/client.js", import.meta.url), "utf8");
+const repo = "deepspeedai/deepspeed";
+const oldTime = "2026-11-20T00:00:00.000Z";
+const newTime = "2026-11-26T00:00:00.000Z";
+
+function clientFunction(name) {
+  const match = source.match(new RegExp("^  function " + name + "\\([^]*?^  }", "m"));
+  assert.ok(match, "Missing client function: " + name);
+  return match[0];
+}
+
+function harness(fetchImpl) {
+  const nodes = Object.fromEntries(["pbo-tabs", "pbo-body", "pbo-sub", "pbo-mode", "pbw-row"].map(id => [id, {
+    innerHTML: "", textContent: "", title: "", style: {}, querySelector() { return null; }
+  }]));
+  const timers = new Map();
+  let timerId = 0;
+  const cols = ["waiting_me", "waiting_author", "ready_merge", "merged", "inbox"].map(key => ({ key, name: key, color: "blue" }));
+  const ctx = vm.createContext({
+    cfg: { repos: [repo], user: "alice", inactiveDays: 30, sort: {}, inbox: { drafts: true, author: "", keyword: "" }, stars: {} },
+    data: null, busy: false, activeRepo: repo, boardMode: "pr", currentCards: {}, inboxRaw: [],
+    COLS: cols, ISS_COLS: cols, MINE_COLS: cols, REASONS: {}, ISS_REASONS: {}, MINE_REASONS: {},
+    document: { activeElement: null, getElementById(id) { return nodes[id] || null; } },
+    fetch: fetchImpl || (() => Promise.resolve({ ok: true, json: () => Promise.resolve(good()) })),
+    AbortController, setTimeout(fn, ms) { const id = ++timerId; timers.set(id, { fn, ms }); return id; },
+    clearTimeout(id) { timers.delete(id); },
+    renderRailBadge() {}, detectTransitions() {}, detectMineTransitions() {}, saveInboxSoon() {}
+  });
+  const names = ["api", "timeAgo", "esc", "shortName", "displayName", "repoData", "currentRepo", "keepSnapshot", "mergeSnapshots", "snapshotStatus", "statusMark", "refresh", "renderWidget", "renderBoard", "loadingHtml", "pbNum", "sizeHtml", "cardHtml", "starKey", "isStarred", "toggleStar", "pruneMergedStars", "inboxVisible", "countHtml", "listHtml", "filterBarHtml"];
+  vm.runInContext(names.map(clientFunction).join("\n"), ctx, { filename: "client-refresh.vm.js" });
+  return { ctx, nodes, timers };
+}
+
+function snapshot(extra = {}) {
+  return {
+    ok: true, repo, generatedAt: oldTime,
+    counts: { waiting_me: 1, waiting_author: 0, ready_merge: 0, inbox: 0, waiting_others: 0 },
+    columns: { waiting_me: [{ number: 42, title: "Retained PR", author: "alice", url: "https://example.com/42", whenTs: 1 }], merged: [] },
+    issueCounts: { waiting_me: 0, waiting_reporter: 0 }, issueColumns: {}, ...extra
+  };
+}
+function good(extra = {}) {
+  return { ok: true, user: "alice", generatedAt: newTime, repos: [snapshot()], mine: snapshot(), ...extra };
+}
+function failed(extra = {}) {
+  return { ok: true, user: "alice", generatedAt: newTime, repos: [{ repo, ok: false, error: "graphql failed: Something went wrong", ...extra }], mine: { ok: false, error: "mine query failed", ...extra } };
+}
+
+// This validates the real refresh path, not a reimplementation of its merge.
+test("repo and mine failures retain cards while exposing errors, stale status and actual data time", async () => {
+  const { ctx, nodes } = harness(() => Promise.resolve({ ok: true, json: () => Promise.resolve(failed()) }));
+  const previous = good({ generatedAt: oldTime });
+  ctx.data = previous;
+  await ctx.refresh(false, true);
+  assert.equal(ctx.busy, false);
+  assert.equal(ctx.data.repos[0].columns, previous.repos[0].columns);
+  assert.equal(ctx.data.repos[0].stale, true);
+  assert.equal(ctx.data.repos[0].error, "graphql failed: Something went wrong");
+  assert.equal(ctx.data.repos[0].generatedAt, oldTime);
+  assert.match(nodes["pbo-body"].innerHTML, /Retained PR/);
+  assert.match(nodes["pbo-body"].innerHTML, /stale · update failed: graphql failed/);
+  assert.match(nodes["pbo-tabs"].innerHTML, /stale/);
+  assert.match(nodes["pbw-row"].innerHTML, /graphql failed/);
+  assert.match(nodes["pbo-sub"].title, new RegExp(oldTime));
+  assert.doesNotMatch(nodes["pbo-sub"].title, new RegExp(newTime));
+  ctx.boardMode = "mine";
+  ctx.renderBoard();
+  assert.match(nodes["pbo-body"].innerHTML, /mine query failed/);
+  assert.match(nodes["pbo-body"].innerHTML, /Retained PR/);
+});
+
+test("current loading, refreshing and progress are not overwritten by the previous snapshot", () => {
+  const { ctx } = harness();
+  const previous = good({ repos: [snapshot({ refreshing: false, loading: false })] });
+  const next = failed({ refreshing: true, loading: true, progress: { done: 2, total: 9 } });
+  const merged = ctx.mergeSnapshots(next, previous);
+  assert.equal(merged.repos[0].refreshing, true);
+  assert.equal(merged.repos[0].loading, true);
+  assert.equal(merged.repos[0].progress.done, 2);
+  assert.match(ctx.snapshotStatus(merged.repos[0]), /stale · refreshing/);
+  assert.match(ctx.statusMark(merged.repos[0]), /2\/9/);
+  const again = ctx.mergeSnapshots(failed(), merged);
+  assert.equal(again.repos[0].refreshing, false);
+  assert.equal(again.repos[0].loading, false);
+  assert.equal(again.repos[0].progress, null);
+});
+
+test("whole-response and network failures render errors instead of silently returning", async () => {
+  for (const network of [false, true]) {
+    const { ctx, nodes } = harness(() => network ? Promise.reject(new Error("offline")) : Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: false, error: "backend unavailable" }) }));
+    ctx.data = good({ generatedAt: oldTime });
+    await ctx.refresh(false, true);
+    assert.equal(ctx.busy, false);
+    assert.equal(ctx.data.stale, true);
+    assert.equal(ctx.data.repos[0].generatedAt, oldTime);
+    assert.match(nodes["pbo-body"].innerHTML, /Retained PR/);
+    assert.match(nodes["pbo-body"].innerHTML, network ? /offline/ : /backend unavailable/);
+  }
+});
+
+test("partial warnings remain usable and visible without marking all cards stale", async () => {
+  const next = good({ repos: [snapshot({ generatedAt: newTime, warning: "PR #8905 reviews unavailable" })] });
+  const { ctx, nodes } = harness(() => Promise.resolve({ ok: true, json: () => Promise.resolve(next) }));
+  ctx.data = ctx.mergeSnapshots(failed(), good());
+  await ctx.refresh(false, true);
+  assert.equal(ctx.data.repos[0].stale, undefined);
+  assert.match(nodes["pbo-body"].innerHTML, /partial data: PR #8905 reviews unavailable/);
+  assert.match(nodes["pbo-body"].innerHTML, /Retained PR/);
+  assert.match(nodes["pbo-tabs"].innerHTML, /PR #8905/);
+  assert.match(nodes["pbo-sub"].title, new RegExp(newTime));
+  assert.doesNotMatch(nodes["pbo-body"].innerHTML, /stale/);
+});
+
+test("first-load errors differ from genuine loading and progress remains visible", () => {
+  const { ctx, nodes } = harness();
+  ctx.data = failed();
+  ctx.renderBoard();
+  assert.match(nodes["pbo-body"].innerHTML, /update failed.*Something went wrong/);
+  assert.doesNotMatch(nodes["pbo-body"].innerHTML, /loading first snapshot/);
+  ctx.data = failed({ loading: true, refreshing: true, progress: { done: 3, total: 9 } });
+  ctx.renderBoard();
+  assert.match(nodes["pbo-body"].innerHTML, /loading first snapshot/);
+  assert.match(nodes["pbo-body"].innerHTML, /3\/9 searches/);
+});
+
+test("unknown stale data time never uses the newer envelope timestamp", () => {
+  const { ctx, nodes } = harness();
+  ctx.data = good({ repos: [snapshot({ stale: true, error: "offline", generatedAt: undefined })] });
+  ctx.renderBoard();
+  assert.match(nodes["pbo-sub"].textContent, /data time unknown/);
+  assert.doesNotMatch(nodes["pbo-sub"].title, new RegExp(newTime));
+});
+
+test("repeated failures never stamp an unknown retained snapshot with a poll time", () => {
+  const { ctx } = harness();
+  const previous = good({ generatedAt: undefined, repos: [snapshot({ generatedAt: undefined })] });
+  const first = ctx.mergeSnapshots(failed(), previous);
+  assert.equal(first.repos[0].generatedAt, undefined);
+  const second = ctx.mergeSnapshots(failed(), first);
+  assert.equal(second.repos[0].generatedAt, undefined);
+});
+
+test("hung fetch or body decoding times out, aborts and releases busy for the next refresh", async () => {
+  for (const hungBody of [false, true]) {
+    let signal;
+    let calls = 0;
+    const { ctx, nodes, timers } = harness((url, opts) => {
+      calls++;
+      signal = opts.signal;
+      return hungBody ? Promise.resolve({ ok: true, json: () => new Promise(() => {}) }) : new Promise(() => {});
+    });
+    ctx.data = good();
+    const pending = ctx.refresh(false, true);
+    await Promise.resolve();
+    const timer = [...timers.values()].find(timer => timer.ms === 30000);
+    assert.ok(timer);
+    timer.fn();
+    await pending;
+    assert.equal(signal.aborted, true);
+    assert.equal(ctx.busy, false);
+    assert.equal(timers.size, 0);
+    assert.match(nodes["pbo-body"].innerHTML, /Refresh timed out after 30s/);
+    ctx.fetch = () => { calls++; return Promise.resolve({ ok: true, json: () => Promise.resolve(good()) }); };
+    await ctx.refresh(false, true);
+    assert.equal(calls, 2);
+    assert.equal(ctx.busy, false);
+    assert.equal(ctx.data.repos[0].stale, undefined);
+  }
+});
+
+test("HTTP and JSON errors surface and busy clears even when render throws", async () => {
+  for (const response of [{ ok: false, status: 503 }, { ok: true, json() { throw new Error("bad JSON"); } }]) {
+    const { ctx, nodes } = harness(() => Promise.resolve(response));
+    await ctx.refresh(false, true);
+    assert.equal(ctx.busy, false);
+    assert.match(nodes["pbw-row"].innerHTML, /HTTP 503|bad JSON/);
+  }
+  const { ctx } = harness();
+  ctx.renderWidget = () => { throw new Error("render failure"); };
+  await assert.rejects(ctx.refresh(false, true), /render failure/);
+  assert.equal(ctx.busy, false);
+});
+
+test("upstream stars, merged-star pruning and PR size rendering survive refresh changes", async () => {
+  const next = good({ repos: [snapshot({ columns: { waiting_me: [], merged: [{ number: 42 }] } })] });
+  const { ctx } = harness(() => Promise.resolve({ ok: true, json: () => Promise.resolve(next) }));
+  ctx.cfg.stars[repo + "#42"] = 1;
+  ctx.cfg.stars[repo + "#99"] = 1;
+  await ctx.refresh(false, true);
+  assert.equal(ctx.cfg.stars[repo + "#42"], undefined);
+  assert.equal(ctx.cfg.stars[repo + "#99"], 1);
+  const card = { repo, number: 99, kind: "pr", title: "starred", files: 2, additions: 1200, deletions: 3 };
+  assert.match(ctx.cardHtml(card, "waiting_me"), /pb-starred/);
+  assert.match(ctx.cardHtml(card, "waiting_me"), /data-star=/);
+  assert.match(ctx.cardHtml(card, "waiting_me"), /\+1\.2k/);
+  assert.equal(ctx.sizeHtml({}), "");
+  // Run the exact delegated star-click branch without instantiating an overlay.
+  const start = source.indexOf('      var starEl = e.target.closest');
+  const end = source.indexOf('      // Card click:', start);
+  assert.ok(start >= 0 && end > start);
+  vm.runInContext("function starClick(e) {\n" + source.slice(start, end) + "\n}", ctx);
+  const classes = new Map();
+  const attrs = new Map();
+  const star = { getAttribute: () => repo + "#99", setAttribute: (k, v) => attrs.set(k, v), classList: { toggle: (k, v) => classes.set(k, v) }, closest: () => ({ classList: { toggle: (k, v) => classes.set(k, v) } }) };
+  let stopped = false;
+  ctx.starClick({ target: { closest: () => star }, stopPropagation() { stopped = true; }, preventDefault() {} });
+  assert.equal(stopped, true);
+  assert.equal(ctx.cfg.stars[repo + "#99"], undefined);
+  assert.equal(classes.get("pb-starred"), false);
+  assert.equal(attrs.get("aria-pressed"), "false");
+});

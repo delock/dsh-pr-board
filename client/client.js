@@ -522,7 +522,25 @@
   }
   function currentRepo() { return activeRepo && cfg.repos.indexOf(activeRepo) >= 0 ? activeRepo : (cfg.repos[0] || ""); }
 
-  function api(path, opts) { return fetch(path, opts).then(function (r) { return r.json(); }); }
+  function api(path, opts, timeoutMs) {
+    var controller = timeoutMs && typeof AbortController !== "undefined" ? new AbortController() : null;
+    var timer;
+    var request = Promise.resolve().then(function () {
+      return fetch(path, controller ? Object.assign({}, opts, { signal: controller.signal }) : opts);
+    }).then(function (r) {
+      if (timeoutMs && r.ok === false) throw new Error("HTTP " + r.status);
+      return r.json();
+    });
+    if (!timeoutMs) return request;
+    // Race even when fetch (or response.json) ignores abort: busy must clear.
+    var timeout = new Promise(function (_, reject) {
+      timer = setTimeout(function () {
+        reject(new Error("Refresh timed out after " + timeoutMs / 1000 + "s"));
+        if (controller) controller.abort();
+      }, timeoutMs);
+    });
+    return Promise.race([request, timeout]).finally(function () { clearTimeout(timer); });
+  }
 
   function timeAgo(iso) {
     if (!iso) return "";
@@ -539,6 +557,64 @@
   }
 
   // ---------- data loading + transition detection ----------
+  function keepSnapshot(next, previous, previousTime) {
+    if (!next || next.ok || !previous || !previous.ok) return next;
+    // Retain card payload, not old lifecycle flags. An active paced cycle is
+    // different from a failed update, even when both use the last good cards.
+    return Object.assign({}, previous, next, {
+      ok: true, stale: true,
+      columns: previous.columns, counts: previous.counts,
+      issueColumns: previous.issueColumns, issueCounts: previous.issueCounts,
+      generatedAt: previous.generatedAt || (!previous.stale ? previousTime : undefined),
+      loading: !!next.loading, refreshing: !!next.refreshing,
+      warning: next.warning || "", warnings: next.warnings || [],
+      progress: next.progress || null,
+      error: next.error || (next.loading || next.refreshing ? "" : "Update failed")
+    });
+  }
+
+  function mergeSnapshots(next, previous) {
+    if (!previous || !previous.ok) return next;
+    if (!next.ok) {
+      var failed = Object.assign({}, next, { ok: false });
+      return Object.assign({}, previous, next, {
+        ok: true, stale: true, generatedAt: previous.generatedAt,
+        loading: !!next.loading, refreshing: !!next.refreshing,
+        repos: (previous.repos || []).map(function (rd) { return keepSnapshot(failed, rd, previous.generatedAt); }),
+        mine: keepSnapshot(failed, previous.mine, previous.generatedAt)
+      });
+    }
+    var byRepo = {};
+    (previous.repos || []).forEach(function (rd) { byRepo[rd.repo] = rd; });
+    return Object.assign({}, next, {
+      repos: (next.repos || []).map(function (rd) {
+        return rd.ok ? Object.assign({}, rd, { generatedAt: rd.generatedAt || next.generatedAt })
+          : keepSnapshot(rd, byRepo[rd.repo], previous.generatedAt);
+      }),
+      mine: next.mine && next.mine.ok
+        ? Object.assign({}, next.mine, { generatedAt: next.mine.generatedAt || next.generatedAt })
+        : keepSnapshot(next.mine, previous.mine, previous.generatedAt)
+    });
+  }
+
+  function snapshotStatus(rd) {
+    if (!rd) return "";
+    var status = rd.refreshing ? "refreshing" : (rd.loading ? "loading first snapshot" : "");
+    if (rd.stale) status = "stale · " + (status || "update failed");
+    else if (!rd.ok && !status) status = "update failed";
+    status += rd.error ? (status ? ": " : "") + rd.error : "";
+    var warning = rd.warning || (Array.isArray(rd.warnings) ? rd.warnings.join("; ") : rd.warnings);
+    return status + (warning ? (status ? " · " : "") + "partial data: " + warning : "");
+  }
+
+  function statusMark(rd) {
+    var status = snapshotStatus(rd);
+    if (!status) return "";
+    var mark = rd.loading && rd.progress && rd.progress.total ? rd.progress.done + "/" + rd.progress.total
+      : (rd.refreshing ? "↻" : "⚠");
+    return ' <span style="font-size:10px;color:' + (rd.stale || !rd.ok ? "#fbbf24" : "inherit") + '" title="' + esc(status) + '">' + mark + (rd.stale ? " stale" : "") + "</span>";
+  }
+
   function refresh(fresh, quiet) {
     if (!cfg.repos.length) {
       data = { ok: false, error: "No repositories added yet" };
@@ -550,27 +626,17 @@
     busy = true;
     var q = "?repos=" + encodeURIComponent(cfg.repos.join(",")) + "&user=" + encodeURIComponent(cfg.user) +
       "&days=" + (isFinite(cfg.inactiveDays) ? cfg.inactiveDays : 30) + (fresh ? "&fresh=1" : "");
-    return api("/api/pr-board/data" + q).then(function (v) {
-      busy = false;
-      // Transient failures (e.g. a search secondary rate-limit blip) must not
-      // wipe the board to "error": keep the last good snapshot — whole-response
-      // level, per-repo level, and the cross-repo "mine" panel. The error state
-      // then only appears when there has never been a good load for that view.
-      if (!v.ok && data && data.ok) return;
-      if (v.ok && data && data.ok) {
-        if (v.mine && !v.mine.ok && data.mine && data.mine.ok) v.mine = data.mine;
-        if (v.repos && data.repos) {
-          var prevByRepo = {};
-          data.repos.forEach(function (r) { if (r.ok) prevByRepo[r.repo] = r; });
-          v.repos.forEach(function (r) { if (!r.ok && prevByRepo[r.repo]) Object.assign(r, prevByRepo[r.repo]); });
-        }
-      }
-      data = v;
+    return api("/api/pr-board/data" + q, null, 30000).then(function (v) {
+      data = mergeSnapshots(v, data);
       pruneMergedStars();
       renderWidget();
       renderBoard();
-      if (v.ok && !quiet) { detectTransitions(v); detectMineTransitions(v); }
-    }).catch(function () { busy = false; });
+      if (v.ok && !quiet) { detectTransitions(data); detectMineTransitions(data); }
+    }).catch(function (e) {
+      data = mergeSnapshots({ ok: false, error: e && e.message ? e.message : String(e) }, data);
+      renderWidget();
+      renderBoard();
+    }).finally(function () { busy = false; });
   }
 
   function detectTransitions(v) {
@@ -1171,7 +1237,7 @@
         // First-snapshot loading shows live search progress, not a scary error.
         var lp = rd && rd.loading && rd.progress && rd.progress.total ? rd.progress.done + "/" + rd.progress.total : "…";
         html += '<div class="pbw-repo" data-widget-repo="' + esc(repo) + '" title="' + esc(repo) + '"><span class="pbw-name">' +
-          esc(displayName(repo)) + '</span><span class="pbw-chip" style="opacity:.6">⏳ ' + lp + "</span></div>";
+          esc(displayName(repo)) + '</span><span class="pbw-chip" style="opacity:.6" title="' + esc(snapshotStatus(rd)) + '">' + (rd && !rd.loading && !rd.refreshing ? "⚠ update failed" : "⏳ " + lp) + "</span></div>";
         return;
       }
       var c = rd.counts;
@@ -1180,7 +1246,7 @@
       // the numbers) | four number columns. Issue numbers share the PR columns,
       // so me/reporter sit directly under their PR counterparts.
       html += '<div class="pbw-rblock" data-widget-repo="' + esc(repo) + '" title="' + esc(repo) + ' pull requests">' +
-        '<span class="pbw-name">' + esc(displayName(repo)) + "</span>" +
+        '<span class="pbw-name">' + esc(displayName(repo)) + statusMark(rd) + "</span>" +
         '<span class="pbw-kind" title="pull requests">pr</span>' +
         '<span class="pbw-cell me" title="PRs waiting on me">' + c.waiting_me + "</span>" +
         '<span class="pbw-cell author" title="PRs waiting on author">' + c.waiting_author + "</span>" +
@@ -1197,7 +1263,7 @@
     var mn = data && data.mine && data.mine.ok ? data.mine.counts : null;
     if (mn) {
       html += '<div class="pbw-rblock pbw-mine-row" data-widget-mine="1" title="Pull requests you authored (all repos)">' +
-        '<span class="pbw-name">mine</span><span class="pbw-kind">pr</span>' +
+        '<span class="pbw-name">mine' + statusMark(data.mine) + '</span><span class="pbw-kind">pr</span>' +
         '<span class="pbw-cell me" title="My PRs needing my move">' + mn.waiting_me + "</span>" +
         '<span class="pbw-cell author" title="My PRs waiting on others">' + mn.waiting_others + "</span>" +
         "</div>";
@@ -1205,7 +1271,7 @@
       var mp = data && data.mine && data.mine.loading && data.mine.progress && data.mine.progress.total
         ? data.mine.progress.done + "/" + data.mine.progress.total : "…";
       html += '<div class="pbw-rblock pbw-mine-row" data-widget-mine="1" title="Pull requests you authored (all repos)">' +
-        '<span class="pbw-name">mine</span><span class="pbw-kind">pr</span>' +
+        '<span class="pbw-name">mine' + statusMark(data.mine) + '</span><span class="pbw-kind">pr</span>' +
         '<span class="pbw-cell me" style="opacity:.6" title="loading first snapshot">⏳</span>' +
         '<span class="pbw-cell author" style="opacity:.6" title="loading first snapshot">' + mp + "</span>" +
         "</div>";
@@ -1264,6 +1330,7 @@
   // box, not an error: spinner + "n/m searches" straight from the host-side
   // search-lane counters, plus a paced-queue ETA hint.
   function loadingHtml(label, rd) {
+    if (rd && !rd.loading && !rd.refreshing) return '<div class="pbo-error" role="alert">' + esc(label) + ": " + esc(snapshotStatus(rd)) + "</div>";
     var p = rd && rd.progress;
     var prog = p && p.total ? " · " + p.done + "/" + p.total + " searches" : "";
     var eta = p && p.total ? " · ~" + Math.max(1, Math.round((p.total - p.done) * 4)) + "s left" : "";
@@ -1382,24 +1449,19 @@
     if (tabs) {
       var th = "";
       var mineActive = boardMode === "mine";
-      // Per-repo paced-refresh state: repos whose cycle is still draining show
-      // a progress marker ("3/9" while loading the first snapshot, ↻ while
-      // refreshing over stale data) so old data reads as "updating", not "stale".
+      // Keep active refresh, retained stale cards and partial-data warnings
+      // visible on every tab, not just the currently selected board.
       var refMap = {};
       ((data && data.repos) || []).forEach(function (r) { refMap[r.repo] = r; });
       cfg.repos.forEach(function (repo) {
         var act = !mineActive && repo === currentRepo();
         var st = refMap[repo];
-        var mark = "";
-        if (st && !st.ok && st.loading && st.progress && st.progress.total) mark = ' <span style="opacity:.65;font-size:10px" title="loading first snapshot">' + st.progress.done + "/" + st.progress.total + "</span>";
-        else if (st && st.refreshing) mark = ' <span style="opacity:.6;font-size:10px" title="refresh in progress">↻</span>';
+        var mark = statusMark(st);
         th += '<span class="pbo-tab' + (act ? " pb-active" : "") + '" data-tab="' + esc(repo) + '" title="' + esc(repo) + '">' +
           esc(displayName(repo)) + mark +
           '<i class="pbo-tab-x" data-remove="' + esc(repo) + '" title="Stop monitoring ' + esc(repo) + '">×</i></span>';
       });
-      var mineMark = (data && data.mine && !data.mine.ok && data.mine.loading && data.mine.progress && data.mine.progress.total)
-        ? ' <span style="opacity:.65;font-size:10px" title="loading first snapshot">' + data.mine.progress.done + "/" + data.mine.progress.total + "</span>"
-        : (data && data.mine && data.mine.refreshing ? ' <span style="opacity:.6;font-size:10px" title="refresh in progress">↻</span>' : "");
+      var mineMark = statusMark(data && data.mine);
       th += '<span class="pbo-tab' + (mineActive ? " pb-active" : "") + ' pbo-tab-mine" data-tab-mine="1" title="Pull requests you authored (all repos)">mine' + mineMark + "</span>";
       th += '<span class="pbo-tab pbo-tab-add" data-tab-add="1" title="Add a repository">+</span>';
       tabs.innerHTML = th;
@@ -1420,7 +1482,17 @@
       modeBtn.textContent = issueMode ? "→ Pull requests" : "→ Issues";
     }
     var sub = document.getElementById("pbo-sub");
-    if (sub) sub.textContent = (mineMode ? "my pull requests" : repo + (issueMode ? " · issues" : " · pull requests")) + " · @" + data.user + " · updated " + timeAgo(data.generatedAt);
+    var snapshot = mineMode ? data.mine : rd;
+    // Repo/mine timestamps describe the cards; the envelope may only describe
+    // the latest poll. Retained cards must never acquire that newer poll time.
+    var generatedAt = snapshot && snapshot.generatedAt || (snapshot && !snapshot.stale ? data.generatedAt : "");
+    var validTime = generatedAt && isFinite(Date.parse(generatedAt));
+    var status = snapshotStatus(snapshot);
+    if (sub) {
+      sub.textContent = (mineMode ? "my pull requests" : repo + (issueMode ? " · issues" : " · pull requests")) + " · @" + data.user +
+        (validTime ? " · data updated " + timeAgo(generatedAt) : " · data time unknown") + (status ? " · " + status : "");
+      sub.title = (validTime ? "Data generated at " + generatedAt : "Data generation time unavailable") + (status ? " · " + status : "");
+    }
     if (mineMode) {
       if (!data.mine) { body.innerHTML = '<div class="pbo-loading">Loading…</div>'; return; }
       if (!data.mine.ok) {
@@ -1430,7 +1502,8 @@
       if (!rd) { body.innerHTML = '<div class="pbo-loading">Loading…</div>'; return; }
       if (!rd.ok) { body.innerHTML = loadingHtml(repo, rd); return; }
     }
-    var html = "";
+    var html = status ? '<div class="pbo-loading" role="status" style="grid-column:1/-1;color:' +
+      (snapshot.stale || snapshot.warning || snapshot.warnings && snapshot.warnings.length ? "#fbbf24" : "rgba(255,255,255,.65)") + '">' + esc(status) + "</div>" : "";
     // The triage controls exist only on the PR board (the issue/mine boards have
     // no inbox column) and live inside the Inbox header row.
     var triage = !mineMode && !issueMode;
