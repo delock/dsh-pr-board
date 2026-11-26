@@ -804,7 +804,11 @@
 
   function openReviewSession(card) {
     if (jumpBusy) return;
-    if (!CTX || !svc("sessions")) { window.open(card.url, "_blank"); return; }
+    if (!CTX || !svc("sessions")) {
+      console.error("[pr-board] sessions service unavailable:", svcDiag());
+      toast("PR board: session service unavailable — reload this page and try again. Use ↗ to open GitHub.");
+      return;
+    }
     jumpBusy = true;
     setTimeout(function () { if (jumpBusy) { jumpBusy = false; toast("PR board: jump timed out — click again"); } }, 15000);
     try {
@@ -834,20 +838,28 @@
       // and scored: "repo#N" (our convention) beats "#N" (human convention);
       // ties go to the most recently updated. Bare numbers without "#" never
       // match — too false-positive-prone.
-      svc("sessions").search(String(card.number)).then(function (res) {
-        var items = (res && res.ok && res.value && res.value.items) || [];
-        if (wsPath) {
-          items = items.filter(function (it) { return typeof it.cwd !== "string" || it.cwd === wsPath; });
-        }
+      var searchController = new AbortController();
+      var searchTimer = setTimeout(function () { searchController.abort(); }, 15000);
+      Promise.resolve(svc("sessions").search(String(card.number), searchController.signal)).then(function (res) {
+        if (!res || !res.ok) throw (res && res.error) || new Error("Session search failed");
+        var items = (res.value && res.value.items) || [];
+        // Current hosts return only {sessionId, snippet}; titles and cwd live
+        // in the catalog. Keep legacy rich search results working as well.
+        var snap = svc("sessions").list.getSnapshot();
+        var byId = (snap && snap.byId) || {};
         var best = null;
         for (var i = 0; i < items.length; i++) {
-          var it = items[i];
-          var title = it.title || "";
-          var score = title.indexOf(tag) >= 0 ? 3 : (title.indexOf("#" + card.number) >= 0 ? 2 : 0);
+          var it = items[i], sid = it.sessionId || it.id;
+          if (!sid) continue;
+          var summary = byId[sid] || it;
+          if (wsPath && typeof summary.cwd === "string" && summary.cwd !== wsPath) continue;
+          var title = String(summary.title || "").toLowerCase();
+          var numberMatch = new RegExp("#" + card.number + "(?![0-9])").test(title);
+          var score = numberMatch ? (title.indexOf(tag.toLowerCase()) >= 0 ? 3 : 2) : 0;
           if (!score) continue;
-          var at = Date.parse(it.updatedAt || "") || 0;
+          var at = typeof summary.updatedAt === "number" ? summary.updatedAt : (Date.parse(summary.updatedAt || "") || 0);
           if (!best || score > best.score || (score === best.score && at > best.at)) {
-            best = { score: score, at: at, sid: it.sessionId || it.id };
+            best = { score: score, at: at, sid: sid };
           }
         }
         if (best) {
@@ -855,7 +867,10 @@
           return finishJump(best.sid, card, false, tag);
         }
         createReviewSession(card, key, tag);
-      }, function (e) { jumpBusy = false; ghFallback("Session search failed: " + errText(e)); });
+      }).catch(function (e) {
+        jumpBusy = false;
+        ghFallback("Session search/jump failed: " + errText(e));
+      }).finally(function () { clearTimeout(searchTimer); });
     } catch (e) {
       jumpBusy = false;
       console.error("[pr-board] openReviewSession failed:", e);
@@ -1040,7 +1055,12 @@
     if (ui && typeof ui.openSession === "function") {
       try { ui.openSession(sessionId); return; } catch (e) { console.error("[pr-board] openSession failed:", e); }
     }
-    try { svc("sessions").open(sessionId); } catch (e) {}
+    var sessions = svc("sessions");
+    if (sessions && typeof sessions.open === "function") {
+      sessions.open(sessionId);
+      return;
+    }
+    throw new Error("Could not open session: uiWorkspace.openSession is unavailable or failed (reload this page; details in console)");
   }
 
   function finishJump(sessionId, card, created, tag) {
@@ -1941,6 +1961,9 @@
     if (!CTX) return null;
     try {
       if (CTX[name]) return CTX[name];
+    } catch (e) {}
+    // A throwing property getter must not skip the independent get fallback.
+    try {
       if (typeof CTX.get === "function") return CTX.get(name) || null;
     } catch (e) {}
     return null;
