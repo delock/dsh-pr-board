@@ -22,7 +22,8 @@ function harness(services = {}) {
     createReviewSession(...args) { created.push(args); ctx.jumpBusy = false; },
     pickWorkspaceFor() { throw new Error("unexpected picker"); }
   });
-  for (const name of ["svc", "sessionKey", "sessionTag", "errText", "ghFallback", "workspaceFor", "revealSession", "finishJump", "openReviewSession"]) {
+  for (const name of ["svc", "sessionKey", "sessionTag", "errText", "ghFallback", "workspaceFor",
+    "revealSession", "finishJump", "openReviewSession", "isSessionSearchDisabled", "catalogMatch"]) {
     const match = source.match(new RegExp("^  function " + name + "\\([^]*?^  }", "m"));
     assert.ok(match, name);
     vm.runInContext(match[0], ctx);
@@ -44,7 +45,7 @@ test("service lookup tries ctx.get even when the property getter throws", () => 
   Object.defineProperty(services, "sessions", { get() { throw new Error("getter blocked"); } });
   assert.equal(harness(services).ctx.svc("sessions"), service);
 });
-test("current id-only search hits use catalog metadata, workspace and exact PR number", async () => {
+test("catalog match opens the newest exact hit without needing session search", async () => {
   const revealed = [];
   const byId = {
     wrong: { title: "deepspeed#42", cwd: "/other", updatedAt: 999 },
@@ -54,15 +55,32 @@ test("current id-only search hits use catalog metadata, workspace and exact PR n
   };
   const h = harness({ sessions: {
     list: { getSnapshot: () => ({ byId }) },
-    search(query, signal) {
-      assert.equal(query, "42"); assert.ok(signal instanceof AbortSignal);
-      return Promise.resolve({ ok: true, value: { items: Object.keys(byId).map(sessionId => ({ sessionId, snippet: "hit" })) } });
-    }
+    search() { throw new Error("catalog hit must not fall through to search"); }
   }, uiWorkspace: { openSession(sid) { revealed.push(sid); } } });
   h.ctx.openReviewSession(card); await settle();
   assert.deepEqual(revealed, ["newer"]);
   assert.equal(h.created.length, 0); assert.equal(h.opened.length, 0);
   assert.equal(h.bound[0][1], "newer"); assert.equal(h.hidden(), true);
+  assert.equal(h.ctx.jumpBusy, false);
+});
+test("a disabled session-query index creates a review session instead of falling back to GitHub", async () => {
+  const h = harness({ sessions: {
+    list: { getSnapshot: () => ({ byId: {} }) },
+    search: async () => ({ ok: false, error: {
+      message: 'session search failed: SessionQueryError: session search is disabled: this deployment configures the session-query index with openAt "never"'
+    } })
+  } });
+  h.ctx.openReviewSession(card); await settle();
+  assert.equal(h.created.length, 1);
+  assert.equal(h.opened.length, 0);
+  assert.equal(h.toasts.length, 0);
+  assert.equal(h.ctx.jumpBusy, false);
+});
+test("a host without a search face still creates a review session from an empty catalog", async () => {
+  const h = harness({ sessions: { list: { getSnapshot: () => ({ byId: {} }) } } });
+  h.ctx.openReviewSession(card); await settle();
+  assert.equal(h.created.length, 1);
+  assert.equal(h.opened.length, 0);
   assert.equal(h.ctx.jumpBusy, false);
 });
 test("legacy rich search results still open their existing session", async () => {

@@ -692,6 +692,38 @@
   function sessionKey(card) { return ((card.repo || currentRepo()) + "#" + card.number).toLowerCase(); }
   function sessionTag(card) { return shortName(card.repo || currentRepo()) + "#" + card.number; }
 
+  // A deployment can mount the session-query index with openAt "never": search
+  // then refuses permanently ("session search is disabled"). That is a
+  // structural fact about the host, not a failed click — the board must keep
+  // working without it.
+  function isSessionSearchDisabled(e) {
+    return /search is disabled|SESSION_QUERY_SEARCH_DISABLED/i.test(errText(e));
+  }
+
+  // Best existing session for a card, read from the browser's session catalog.
+  // A title must carry "#N" (bare numbers are too false-positive-prone), and a
+  // summary reporting a cwd must live in this repo's workspace. This is the
+  // PRIMARY match step: synchronous, free, and independent of the session-query
+  // index — which some hosts disable outright. The FTS search further down only
+  // adds a second opinion right after page load, while the catalog hydrates.
+  function catalogMatch(card, wsPath, tag, byId, candidates) {
+    var best = null;
+    var needle = new RegExp("#" + card.number + "(?![0-9])");
+    var ids = candidates || Object.keys(byId || {});
+    for (var k = 0; k < ids.length; k++) {
+      var sid = ids[k];
+      var summary = byId[sid];
+      if (!summary) continue;
+      if (wsPath && typeof summary.cwd === "string" && summary.cwd !== wsPath) continue;
+      var title = String(summary.title || summary.displayTitle || "").toLowerCase();
+      if (!needle.test(title)) continue;
+      var score = title.indexOf(tag.toLowerCase()) >= 0 ? 3 : 2;
+      var at = typeof summary.updatedAt === "number" ? summary.updatedAt : (Date.parse(summary.updatedAt || "") || 0);
+      if (!best || score > best.score || (score === best.score && at > best.at)) best = { score: score, at: at, sid: sid };
+    }
+    return best;
+  }
+
   // Wire errors carry {code, message?, details?} — message is often absent,
   // so fall through code/details before giving up with a generic string.
   function errText(e) {
@@ -824,49 +856,51 @@
         pickWorkspaceFor(card, repo);
         return;
       }
-      if (typeof svc("sessions").search !== "function") {
-        jumpBusy = false;
-        toast("PR board: ctx.sessions.search is unavailable on this host. Details in the browser console.");
-        console.error("[pr-board] ctx.sessions keys:", CTX.sessions && Object.keys(CTX.sessions));
-        return;
-      }
       var wsPath = workspacePathOf(wsId);
-      // Search by the bare number — FTS over "repo#N" needs every term in the
-      // title, and manually-created conversations ("Review PR #8265 …") often
-      // don't name the repo at all. Results are then scoped to this repo's
-      // workspace (sessions carry cwd; items without cwd pass defensively),
-      // and scored: "repo#N" (our convention) beats "#N" (human convention);
-      // ties go to the most recently updated. Bare numbers without "#" never
-      // match — too false-positive-prone.
+      var sessionsSvc = svc("sessions");
+      // Match order: local catalog (instant, works even where search is
+      // disabled) → title search (second opinion while the catalog hydrates) →
+      // create. Search by the bare number, not "repo#N": FTS needs every term
+      // in the title, and manually-created conversations ("Review PR #8265 …")
+      // often don't name the repo.
+      var snap = null;
+      try { snap = sessionsSvc.list && sessionsSvc.list.getSnapshot(); } catch (e) {}
+      var byId = (snap && snap.byId) || {};
+      var local = catalogMatch(card, wsPath, tag, byId);
+      if (local) {
+        bindSession(key, local.sid);
+        return finishJump(local.sid, card, false, tag);
+      }
+      if (typeof sessionsSvc.search !== "function") {
+        // No search face at all; the catalog already ruled out a local hit.
+        return createReviewSession(card, key, tag);
+      }
       var searchController = new AbortController();
       var searchTimer = setTimeout(function () { searchController.abort(); }, 15000);
-      Promise.resolve(svc("sessions").search(String(card.number), searchController.signal)).then(function (res) {
-        if (!res || !res.ok) throw (res && res.error) || new Error("Session search failed");
-        var items = (res.value && res.value.items) || [];
-        // Current hosts return only {sessionId, snippet}; titles and cwd live
-        // in the catalog. Keep legacy rich search results working as well.
-        var snap = svc("sessions").list.getSnapshot();
-        var byId = (snap && snap.byId) || {};
-        var best = null;
-        for (var i = 0; i < items.length; i++) {
-          var it = items[i], sid = it.sessionId || it.id;
-          if (!sid) continue;
-          var summary = byId[sid] || it;
-          if (wsPath && typeof summary.cwd === "string" && summary.cwd !== wsPath) continue;
-          var title = String(summary.title || "").toLowerCase();
-          var numberMatch = new RegExp("#" + card.number + "(?![0-9])").test(title);
-          var score = numberMatch ? (title.indexOf(tag.toLowerCase()) >= 0 ? 3 : 2) : 0;
-          if (!score) continue;
-          var at = typeof summary.updatedAt === "number" ? summary.updatedAt : (Date.parse(summary.updatedAt || "") || 0);
-          if (!best || score > best.score || (score === best.score && at > best.at)) {
-            best = { score: score, at: at, sid: sid };
+      Promise.resolve(sessionsSvc.search(String(card.number), searchController.signal)).then(function (res) {
+        if (res && res.ok) {
+          // Current hosts return only {sessionId, snippet}; titles and cwd live
+          // in the catalog. Legacy rich results carry them inline — resolve
+          // each hit through whichever source has it, then score them alike.
+          var items = (res.value && res.value.items) || [];
+          var ids = [], lookup = {};
+          for (var i = 0; i < items.length; i++) {
+            var sid = items[i].sessionId || items[i].id;
+            if (!sid) continue;
+            ids.push(sid);
+            lookup[sid] = byId[sid] || items[i];
           }
+          var best = catalogMatch(card, wsPath, tag, lookup, ids);
+          if (best) {
+            bindSession(key, best.sid);
+            return finishJump(best.sid, card, false, tag);
+          }
+          return createReviewSession(card, key, tag);
         }
-        if (best) {
-          bindSession(key, best.sid);
-          return finishJump(best.sid, card, false, tag);
-        }
-        createReviewSession(card, key, tag);
+        // A disabled index can never answer, so it means "no match": create a
+        // session instead of punting the click to GitHub.
+        if (isSessionSearchDisabled(res && res.error)) return createReviewSession(card, key, tag);
+        throw (res && res.error) || new Error("Session search failed");
       }).catch(function (e) {
         jumpBusy = false;
         ghFallback("Session search/jump failed: " + errText(e));
