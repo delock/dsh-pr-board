@@ -190,14 +190,25 @@ warning. If a previous classification exists, it is retained for that PR rather
 than guessing from an incomplete timeline. Dormant PRs/issues are filtered before
 requesting their details.
 
+The one exception: when the only damage is an unreadable review node (for
+example a review whose author account was deleted — GitHub returns the PR intact
+but a `null` review), the PR is still classified from the readable timeline and
+its card carries a **review data partial** badge. Refusing the whole PR used to
+hide it from the board entirely, which is worse than a slightly incomplete
+review history.
+
 If a whole refresh fails, the browser keeps its last good cards but marks the
 view **stale** with the error and the actual snapshot time. Data requests time out
 after 30 seconds so a hung connection cannot permanently block future polls.
 
-单个 PR 的 review 时间线出现 GraphQL 错误时，不再丢弃整个仓库的更新：正常卡片与
+如果某个 PR 的 review 时间线路由出错，不再丢弃整个仓库的更新：正常卡片与
 Inbox 继续刷新；GitHub 内部错误仅重试受影响的 PR 一次，持续失败则显示
-**Partial update** 警告，有旧分类时保留而不根据残缺时间线猜测。整轮取数失败时
-保留旧卡并显示 **stale**、失败原因和真实快照时间；请求超时后轮询会继续重试。
+**Partial update** 警告，有旧分类时保留而不根据残缺时间线猜测。
+例外情况：如果唯一损坏的是一条读不出的 review 节点（例如 review 作者账号已删除，
+GitHub 返回该节点为 `null` 而 PR 其余数据完好），仍用可读时间线分类，并在卡片上标
+**review data partial**。否则整条 PR 会从看板消失，比 review 历史略有缺失更糟。
+
+整轮取数失败时保留旧卡并显示 **stale**、失败原因和真实快照时间；请求超时后轮询会继续重试。
 
 Run the offline behavioral tests with `npm test` (Node.js, no dependencies or
 GitHub credentials required). · 用 `npm test` 运行离线行为测试，无需额外依赖或 GitHub 登录。

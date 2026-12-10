@@ -133,6 +133,7 @@
 #pr-board-overlay .pbo-badge-ciqueue{padding:0 6px;border-radius:6px;font-size:11px;background:rgba(148,163,184,.25);color:#cbd5e1}
 #pr-board-overlay .pbo-badge-cipass{padding:0 6px;border-radius:6px;font-size:11px;background:rgba(52,211,153,.2);color:#6ee7b7}
 #pr-board-overlay .pbo-badge-draft{padding:0 6px;border-radius:6px;font-size:11px;background:rgba(148,163,184,.25);color:#cbd5e1}
+#pr-board-overlay .pbo-badge-partial{padding:0 6px;border-radius:6px;font-size:11px;background:rgba(251,191,36,.18);color:#fcd34d}
 /* PR size stats (GitHub diffstat style), right end of the meta row. The red
    side carries the tuned 11.5px / +0.5px offset agreed on in the mockup
    (docs/size-mockup.html) — optical balance vs the green figures. */
@@ -1376,6 +1377,7 @@
       else if (c.ci === "SUCCESS") meta += '<span class="pbo-badge-cipass">CI ✓</span>';
       if (c.mergeable === "CONFLICTING") meta += '<span class="pbo-badge-conflict">conflict</span>';
       if (c.isDraft) meta += '<span class="pbo-badge-draft">draft</span>';
+      if (c.partial) meta += '<span class="pbo-badge-partial" title="GitHub could not serialize one or more review nodes; this card is classified from the readable timeline">review data partial</span>';
       meta += sizeHtml(c);
     }
     meta += "</div>";

@@ -190,8 +190,10 @@ async function ghAliasedDetails(owner, name, numbers, field, fields) {
     const errors = Array.isArray(data.errors) ? data.errors : [];
     const repo = data.data && data.data.repository;
     // gh exits nonzero even when GitHub returned usable data alongside an
-    // INTERNAL error in one alias (e.g. a broken review node). Never classify
-    // that alias from an incomplete timeline, but do keep its healthy peers.
+    // INTERNAL error in one alias (e.g. a broken review node). One an alias
+    // cannot be classified from the partial timeline — except when the damage
+    // is a single unreadable review node (see below) — so retry it once, then
+    // fail closed and let the previous classification survive as stale.
     const affected = new Map();
     for (const e of errors) {
       const path = e.path;
@@ -212,6 +214,24 @@ async function ghAliasedDetails(owner, name, numbers, field, fields) {
           out.warnings.push(String(e.message || e));
         }
       }
+      // GitHub can return the PR intact while one of its review nodes is null
+      // and erroring — typically a review whose author account was deleted, so
+      // the review can never be serialized again (REST fails too). Marking the
+      // whole PR failed hides it from the board entirely; instead keep the
+      // alias, drop the null node, and flag the card so the user knows part of
+      // the review timeline was unreadable. Deliberately narrow: every error
+      // must be an INTERNAL review-node error and a null review node must be
+      // visibly present — anything else still fails closed.
+      const node = repo["p" + j];
+      const reviewOnly = aliasErrors.length && aliasErrors.every((e) => e.type === "INTERNAL" && isReviewNodeError(e));
+      const visibleNulls = !!(node && node.reviews && Array.isArray(node.reviews.nodes) && node.reviews.nodes.some((n) => !n));
+      if (reviewOnly && visibleNulls) {
+        node.reviews.nodes = node.reviews.nodes.filter(Boolean);
+        node.partialReviews = true;
+        out.push(node);
+        out.warnings.push(`${field} #${chunk[j]} classified with ${aliasErrors.length} unreadable review node(s) — partial review data`);
+        continue;
+      }
       out.failedNumbers.push(chunk[j]);
       out.warnings.push(`${field} #${chunk[j]} details unavailable` + (aliasErrors.length ? ": " + aliasErrors[0].message : ""));
     }
@@ -224,6 +244,13 @@ async function ghAliasedDetails(owner, name, numbers, field, fields) {
     }
   }
   return out;
+}
+
+// True when a GraphQL error is confined to a PullRequest.reviews connection
+// (path "repository.pN.reviews..."), as opposed to the PR node itself.
+function isReviewNodeError(e) {
+  const p = e && e.path;
+  return Array.isArray(p) && p[0] === "repository" && /^p\d+$/.test(String(p[1])) && p[2] === "reviews";
 }
 
 function detailWarning(...lists) {
@@ -499,6 +526,9 @@ function card(pr, verdict, extra) {
     files: typeof pr.changedFiles === "number" ? pr.changedFiles : null,
     additions: typeof pr.additions === "number" ? pr.additions : null,
     deletions: typeof pr.deletions === "number" ? pr.deletions : null,
+    // Set when GitHub could not serialize one review node but the rest of the
+    // PR arrived: the card is real, the review timeline is slightly incomplete.
+    partial: !!pr.partialReviews,
   };
 }
 

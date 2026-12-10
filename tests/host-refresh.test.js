@@ -94,6 +94,41 @@ test("transport and unscoped GraphQL failures yield explicit partial warnings, n
   }
 });
 
+test("a single unreadable review node keeps the PR and flags partial review data", async () => {
+  const ctx = host(); let calls = 0;
+  ctx.stub = async () => {
+    calls++;
+    return { ok: false, stdout: JSON.stringify({
+      data: { repository: { p0: { number: 1, reviews: { nodes: [{ author: { login: "a" }, state: "COMMENTED" }, null] } } } },
+      errors: [{ type: "INTERNAL", path: ["repository", "p0", "reviews", "nodes", 1], message: "boom" }],
+    }) };
+  };
+  vm.runInContext("gh = stub", ctx);
+  const out = await vm.runInContext('ghAliasedDetails("o", "r", [1], "pullRequest", "number reviews{nodes{state}}")', ctx);
+  assert.equal(calls, 2); // one targeted retry, then partial acceptance
+  assert.deepEqual(plain(out).map((p) => p.number), [1]);
+  assert.equal(out[0].reviews.nodes.length, 1);
+  assert.equal(out[0].partialReviews, true);
+  assert.deepEqual(plain(out.failedNumbers), []);
+  assert.match(out.warnings.join(" "), /unreadable review node/);
+});
+
+test("review-node errors without a visible null node still fail closed", async () => {
+  const ctx = host(); let calls = 0;
+  ctx.stub = async () => {
+    calls++;
+    return { ok: false, stdout: JSON.stringify({
+      data: { repository: { p0: { number: 1, reviews: { nodes: [] } } } },
+      errors: [{ type: "INTERNAL", path: ["repository", "p0", "reviews", "nodes", 0], message: "boom" }],
+    }) };
+  };
+  vm.runInContext("gh = stub", ctx);
+  const out = await vm.runInContext('ghAliasedDetails("o", "r", [1], "pullRequest", "number reviews{nodes{state}}")', ctx);
+  assert.equal(calls, 2);
+  assert.deepEqual(plain(out), []);
+  assert.deepEqual(plain(out.failedNumbers), [1]);
+});
+
 test("collect filters dormant detail requests and updates Inbox despite PR and issue detail failures", async () => {
   const ctx = host(); const now = new Date().toISOString();
   ctx.search = async (_repo, qualifiers) => qualifiers.length
@@ -149,7 +184,7 @@ test("failed targeted retry does not mark healthy aliases or later chunks failed
   assert.match(result.warnings.join(" "), /connection reset/);
 });
 
-test("collect never classifies an alias with an errored review timeline", async () => {
+test("collect refuses an errored alias with no readable review data left", async () => {
   const ctx = host(); const now = new Date().toISOString(); const classified = [];
   ctx.search = async (_repo, qualifiers) => qualifiers.length
     ? [1, 2].map((number) => ({ number, updatedAt: now }))
@@ -171,6 +206,26 @@ test("collect never classifies an alias with an errored review timeline", async 
   assert.equal(result.columns.inbox[0].number, 3);
   const healthy = result.columns.waiting_me[0];
   assert.deepEqual([healthy.files, healthy.additions, healthy.deletions], [4, 8, 2]);
+});
+
+test("collect classifies a PR whose review node is unreadable and marks the card partial", async () => {
+  const ctx = host(); const now = new Date().toISOString();
+  ctx.search = async (_repo, qualifiers) => qualifiers.length ? [{ number: 5, updatedAt: now }] : [];
+  ctx.issueSearch = async () => [];
+  const review = { author: { login: "me" }, state: "COMMENTED", submittedAt: "2026-12-01T00:00:00Z", comments: { nodes: [] } };
+  ctx.details = async () => Object.assign([{
+    number: 5, state: "OPEN", updatedAt: now, createdAt: now,
+    author: { login: "author" },
+    comments: { nodes: [{ author: { login: "author" }, createdAt: now, body: "addressed the feedback" }] },
+    reviews: { nodes: [review] }, partialReviews: true,
+  }], { failedNumbers: [], warnings: ["pullRequest #5 classified with 1 unreadable review node(s) — partial review data"] });
+  ctx.issueDetails = async () => Object.assign([], { failedNumbers: [], warnings: [] });
+  vm.runInContext("ghSearch = search; ghSearchIssues = issueSearch; ghDetails = details; ghIssueDetails = issueDetails", ctx);
+  const result = await vm.runInContext('collect("o/r", "me", 30)', ctx);
+  assert.deepEqual(plain(result.columns.waiting_me).map((p) => p.number), [5]);
+  assert.equal(result.columns.waiting_me[0].partial, true);
+  assert.deepEqual(plain(result.incomplete.pr), []);
+  assert.match(result.warning, /partial review data/);
 });
 
 test("rolling refresh is single-flight and commits partial results without freezing Inbox", async () => {

@@ -286,3 +286,10 @@ test("issue board renders its Inbox column with triage filters from the host pay
   assert.doesNotMatch(html, /data-claim/);
   assert.equal(ctx.issueInboxRaw.length, 1);
 });
+
+test("partial review data cards carry a badge instead of disappearing", () => {
+  const { ctx } = harness();
+  const card = { repo, number: 8, kind: "pr", title: "reviewed PR", author: "a", url: "https://example.com/8", whenTs: 1 };
+  assert.match(ctx.cardHtml(Object.assign({}, card, { partial: true }), "waiting_me"), /review data partial/);
+  assert.doesNotMatch(ctx.cardHtml(Object.assign({}, card, { partial: false }), "waiting_me"), /review data partial/);
+});
