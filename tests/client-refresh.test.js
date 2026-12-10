@@ -25,8 +25,8 @@ function harness(fetchImpl) {
   let timerId = 0;
   const cols = ["waiting_me", "waiting_author", "ready_merge", "merged", "inbox"].map(key => ({ key, name: key, color: "blue" }));
   const ctx = vm.createContext({
-    cfg: { repos: [repo], user: "alice", inactiveDays: 30, sort: {}, inbox: { drafts: true, author: "", keyword: "" }, stars: {} },
-    data: null, busy: false, activeRepo: repo, boardMode: "pr", currentCards: {}, inboxRaw: [],
+    cfg: { repos: [repo], user: "alice", inactiveDays: 30, sort: {}, inbox: { drafts: true, author: "", keyword: "" }, issueInbox: { author: "", keyword: "" }, stars: {} },
+    data: null, busy: false, activeRepo: repo, boardMode: "pr", currentCards: {}, inboxRaw: [], issueInboxRaw: [],
     COLS: cols, ISS_COLS: cols, MINE_COLS: cols, REASONS: {}, ISS_REASONS: {}, MINE_REASONS: {},
     document: { activeElement: null, getElementById(id) { return nodes[id] || null; } },
     fetch: fetchImpl || (() => Promise.resolve({ ok: true, json: () => Promise.resolve(good()) })),
@@ -34,7 +34,7 @@ function harness(fetchImpl) {
     clearTimeout(id) { timers.delete(id); },
     renderRailBadge() {}, detectTransitions() {}, detectMineTransitions() {}, saveInboxSoon() {}
   });
-  const names = ["api", "timeAgo", "esc", "shortName", "displayName", "repoData", "currentRepo", "keepSnapshot", "mergeSnapshots", "snapshotStatus", "statusMark", "refresh", "renderWidget", "renderBoard", "loadingHtml", "pbNum", "sizeHtml", "cardHtml", "starKey", "isStarred", "toggleStar", "pruneMergedStars", "inboxVisible", "countHtml", "listHtml", "filterBarHtml"];
+  const names = ["api", "timeAgo", "esc", "shortName", "displayName", "repoData", "currentRepo", "keepSnapshot", "mergeSnapshots", "snapshotStatus", "statusMark", "refresh", "renderWidget", "renderBoard", "loadingHtml", "pbNum", "sizeHtml", "cardHtml", "starKey", "isStarred", "toggleStar", "pruneMergedStars", "inboxFilters", "inboxVisible", "countHtml", "listHtml", "filterBarHtml"];
   vm.runInContext(names.map(clientFunction).join("\n"), ctx, { filename: "client-refresh.vm.js" });
   return { ctx, nodes, timers };
 }
@@ -216,4 +216,73 @@ test("upstream stars, merged-star pruning and PR size rendering survive refresh 
   assert.equal(ctx.cfg.stars[repo + "#99"], undefined);
   assert.equal(classes.get("pb-starred"), false);
   assert.equal(attrs.get("aria-pressed"), "false");
+});
+
+test("issue inbox filters by author and keyword independently of the PR inbox", () => {
+  const { ctx } = harness();
+  ctx.boardMode = "issue";
+  const list = [
+    { number: 1, title: "RFC: alpha design", author: "alice", kind: "issue", url: "u1" },
+    { number: 2, title: "RFC: beta design", author: "bob", kind: "issue", url: "u2" }
+  ];
+  assert.equal(ctx.inboxVisible(list).length, 2);
+
+  ctx.cfg.issueInbox.author = "@bob";
+  assert.deepEqual(JSON.parse(JSON.stringify(ctx.inboxVisible(list))).map((c) => c.number), [2]);
+
+  // The PR inbox filter state is a separate bucket: issue typing never leaks.
+  assert.equal(ctx.cfg.inbox.author, "");
+  ctx.cfg.issueInbox.author = "";
+  ctx.cfg.inbox.keyword = "alpha";
+  assert.equal(ctx.inboxVisible(list).length, 2);
+
+  ctx.cfg.issueInbox.keyword = "alpha";
+  assert.deepEqual(JSON.parse(JSON.stringify(ctx.inboxVisible(list))).map((c) => c.number), [1]);
+  ctx.cfg.issueInbox.keyword = "2";
+  assert.deepEqual(JSON.parse(JSON.stringify(ctx.inboxVisible(list))).map((c) => c.number), [2]);
+});
+
+test("issue inbox header has no draft switch; PR inbox keeps its own", () => {
+  const { ctx } = harness();
+  ctx.boardMode = "issue";
+  ctx.cfg.issueInbox.author = "bob";
+  const issueBar = ctx.filterBarHtml();
+  assert.match(issueBar, /data-inbox-author/);
+  assert.match(issueBar, /value="bob"/);
+  assert.doesNotMatch(issueBar, /data-inbox-drafts/);
+  assert.match(issueBar, /Only issues by this author/);
+
+  ctx.boardMode = "pr";
+  const prBar = ctx.filterBarHtml();
+  assert.match(prBar, /data-inbox-drafts/);
+  assert.match(prBar, /Only PRs by this author/);
+});
+
+test("issue inbox cards render without the PR-only I'll review claim button", () => {
+  const { ctx } = harness();
+  const card = { repo, number: 7, kind: "issue", title: "RFC alpha", author: "bob", url: "https://example.com/7", whenTs: 1 };
+  assert.doesNotMatch(ctx.cardHtml(card, "inbox"), /data-claim/);
+  assert.match(ctx.cardHtml(Object.assign({}, card, { kind: "pr" }), "inbox"), /data-claim/);
+});
+
+test("issue board renders its Inbox column with triage filters from the host payload", () => {
+  const { ctx, nodes } = harness();
+  ctx.boardMode = "issue";
+  ctx.data = good({
+    repos: [snapshot({
+      issueColumns: {
+        waiting_me: [], waiting_reporter: [], closed_recent: [],
+        inbox: [{ number: 7, title: "RFC alpha", author: "bob", url: "https://example.com/7", whenTs: 1 }]
+      },
+      issueCounts: { waiting_me: 0, waiting_reporter: 0, inbox: 1 }
+    })]
+  });
+  ctx.renderBoard();
+  const html = nodes["pbo-body"].innerHTML;
+  assert.match(html, /data-col="inbox"/);
+  assert.match(html, /data-inbox-author/);
+  assert.match(html, /RFC alpha/);
+  assert.doesNotMatch(html, /data-inbox-drafts/);
+  assert.doesNotMatch(html, /data-claim/);
+  assert.equal(ctx.issueInboxRaw.length, 1);
 });

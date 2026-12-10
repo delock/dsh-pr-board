@@ -531,7 +531,7 @@ async function collect(repo, me, days) {
   // Issue pools degrade to empty on failure — issue data must never sink the
   // PR board (the sidebar's "error" chip should only mean the PR pipeline died).
   const iss = (p) => p.then((v) => v, () => []);
-  const [requested, reviewed, commented, recent, newest, issAssigned, issMentioned, issCommented, issRecent] = await Promise.all([
+  const [requested, reviewed, commented, recent, newest, issAssigned, issMentioned, issCommented, issRecent, issNewest] = await Promise.all([
     ghSearch(repo, [`review-requested:${me}`], [...open, "--limit", "50"]),
     ghSearch(repo, [`reviewed-by:${me}`], [...open, "--limit", "50"]),
     ghSearch(repo, [`commenter:${me}`], [...open, "--limit", "50"]),
@@ -541,6 +541,10 @@ async function collect(repo, me, days) {
     iss(ghSearchIssues(repo, [`mentions:${me}`], [...open, "--limit", "50"])),
     iss(ghSearchIssues(repo, [`commenter:${me}`], [...open, "--limit", "50"])),
     iss(ghSearchIssues(repo, [`involves:${me}`], ["--sort", "updated", "--limit", "30"])),
+    // Issue Inbox candidate pool: the newest open issues fetched for triage,
+    // from which the client-side author/keyword filters narrow. The same
+    // 100-item single request the PR Inbox pool costs — no GraphQL details.
+    iss(ghSearchIssues(repo, [], [...open, "--sort", "created", "--limit", String(INBOX_POOL)])),
   ]);
 
   const requestedSet = new Set(requested.map((p) => p.number));
@@ -598,7 +602,7 @@ async function collect(repo, me, days) {
   const issueMap = new Map();
   for (const i of [...issAssigned, ...issMentioned, ...issCommented]) issueMap.set(i.number, i);
 
-  const issueCols = { waiting_me: [], waiting_reporter: [], closed_recent: [] };
+  const issueCols = { waiting_me: [], waiting_reporter: [], inbox: [], closed_recent: [] };
   const issueNumbers = [...issueMap.values()].filter((p) => active(p.updatedAt)).map((p) => p.number);
   const issueDetails = issueNumbers.length ? await ghIssueDetails(owner, name, issueNumbers) : [];
   const issueDetailMap = new Map(issueDetails.map((d) => [d.number, d]));
@@ -611,6 +615,16 @@ async function collect(repo, me, days) {
     const when = verdict.whenTs ? new Date(verdict.whenTs).toISOString() : "";
     issueCols[verdict.state].push(card(d, { state: verdict.state, reason: verdict.reason }, { when, whenTs: verdict.whenTs || 0 }));
   }
+  // Issue inbox: newest open issues I haven't been assigned, mentioned on, or
+  // commented on — and didn't author. Search-API cards only (no detail calls),
+  // so the pool costs one paced search; the client filters narrow it by author
+  // and keyword exactly like the PR Inbox. Filtered on updatedAt, not
+  // createdAt: an old issue the reporter is still discussing stays triageable.
+  for (const i of issNewest) {
+    if (issueMap.has(i.number) || (i.author && i.author.login) === me) continue;
+    if (!active(i.updatedAt)) continue;
+    issueCols.inbox.push(card(i, { state: "inbox", reason: "" }, { when: i.createdAt, whenTs: ts(i.createdAt) }));
+  }
   // recently closed issues I was involved in (regression watch), newest first
   const CLOSED_WINDOW_MS = 14 * 86400 * 1000;
   const closedRecent = issRecent
@@ -622,6 +636,7 @@ async function collect(repo, me, days) {
 
   issueCols.waiting_me.sort((a, b) => b.whenTs - a.whenTs);
   issueCols.waiting_reporter.sort((a, b) => b.whenTs - a.whenTs);
+  issueCols.inbox.sort((a, b) => b.whenTs - a.whenTs);
 
   return {
     ok: true,
@@ -639,6 +654,7 @@ async function collect(repo, me, days) {
     issueCounts: {
       waiting_me: issueCols.waiting_me.length,
       waiting_reporter: issueCols.waiting_reporter.length,
+      inbox: issueCols.inbox.length,
       closed_recent: issueCols.closed_recent.length,
     },
     issueColumns: issueCols,

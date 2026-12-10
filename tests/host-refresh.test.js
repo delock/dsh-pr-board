@@ -230,3 +230,36 @@ test("multi-repo response uses each snapshot timestamp and propagates partial wa
   assert.equal(result.repos[0].generatedAt, "2026-11-25T00:00:00Z");
   assert.equal(result.repos[0].warning, "partial");
 });
+
+test("issue inbox triages newest untouched issues and excludes involved, self-authored and dormant ones", async () => {
+  const ctx = host();
+  const now = new Date().toISOString();
+  ctx.search = async () => [];
+  ctx.issueSearch = async (_repo, qualifiers) => {
+    // Empty qualifiers = the newest-open-issues pool; every other call is one
+    // of the involvement searches (assigned / mentioned / commented / involves).
+    if (!qualifiers.length) {
+      return [
+        { number: 1, title: "new RFC", author: { login: "reporter" }, createdAt: "2026-12-01T00:00:00Z", updatedAt: now },
+        { number: 2, title: "my own issue", author: { login: "me" }, createdAt: "2026-12-02T00:00:00Z", updatedAt: now },
+        { number: 3, title: "involved RFC", author: { login: "reporter" }, createdAt: "2026-12-03T00:00:00Z", updatedAt: now },
+        { number: 4, title: "dormant RFC", author: { login: "reporter" }, createdAt: "2020-01-01T00:00:00Z", updatedAt: "2020-01-01T00:00:00Z" },
+      ];
+    }
+    return [{ number: 3, updatedAt: now }];
+  };
+  ctx.issueDetails = async (_owner, _name, numbers) => Object.assign(
+    numbers.map((n) => ({ number: n, state: "OPEN", updatedAt: now, author: { login: "reporter" }, createdAt: now, comments: { nodes: [] } })),
+    { failedNumbers: [], warnings: [] }
+  );
+  vm.runInContext("ghSearch = search; ghSearchIssues = issueSearch; ghIssueDetails = issueDetails", ctx);
+  const result = await vm.runInContext('collect("owner/repo", "me", 30)', ctx);
+  assert.equal(result.ok, true);
+  assert.deepEqual(plain(result.issueColumns.inbox).map((i) => i.number), [1]);
+  assert.equal(result.issueCounts.inbox, 1);
+  // #3 is involved, so it belongs to the support queue, not the inbox.
+  assert.equal(result.issueCounts.waiting_me, 1);
+  assert.deepEqual(plain(result.issueColumns.waiting_me).map((i) => i.number), [3]);
+  // #2 (mine) and #4 (dormant) appear in neither column.
+  assert.doesNotMatch(JSON.stringify(plain(result.issueColumns)), /"number":(2|4)[,}]/);
+});

@@ -14,10 +14,12 @@ titles are all fictional, and the image carries an EXAMPLE stamp.
 <img src="docs/pr-board-sidebar.png" width="316" alt="PR Board sidebar counters with example data">
 
 *The same example data in the sidebar: one PR row and one indented issue row
-per repository (me / author / ready / inbox, then me / reporter), plus a
-`mine` row for PRs you authored. · 同一套示例数据在侧边栏里的样子：每个仓库一行
+per repository (me / author / ready / inbox, then me / reporter / inbox — the
+screenshot predates the issue inbox count), plus a `mine` row for PRs you
+authored. · 同一套示例数据在侧边栏里的样子：每个仓库一行
 PR 计数 + 一行缩进的 issue 计数（等我 / 等作者 / 可合并 / 待分诊，然后是等我 /
-等报告者），外加一行 `mine` 表示你自己提的 PR。*
+等报告者 / 待分诊；截图拍摄于 issue 待分诊计数上线之前），外加一行 `mine`
+表示你自己提的 PR。*
 
 ---
 
@@ -49,16 +51,25 @@ Status-quo polling keeps the board fresh (interval configurable: 1–30 min).
 ## Issue board / Issue 看板
 
 Each monitored repo gets a second sidebar row (indented, `iss` tag) with issue
-counters; clicking it opens a three-column **issue board**: **Waiting on me**
-(the reporter replied after your last comment, or you're assigned/mentioned
-with nothing from you yet), **Waiting on reporter** (you hold the last word),
-and **Recently closed** (closed within 14 days, regression watch). Third-party
-comments don't pull a thread back to you — only the reporter's do. Card clicks
-open or start a review conversation exactly like PR cards.
+counters (waiting on me / waiting on reporter / inbox); clicking it opens a
+four-column **issue board**: **Waiting on me** (the reporter replied after your
+last comment, or you're assigned/mentioned with nothing from you yet),
+**Waiting on reporter** (you hold the last word), **Inbox** (the newest open
+issues you haven't been assigned, mentioned on, or commented on — the same
+triage pool idea as the PR board, with **author** and **keyword** substring
+filters in its header; issues are never drafts, so there is no draft switch
+and no "I'll review" button), and **Recently closed** (closed within 14 days,
+regression watch). Third-party comments don't pull a thread back to you — only
+the reporter's do. Card clicks open or start a review conversation exactly
+like PR cards.
 
-每个监控仓库在侧边栏多一行缩进的 issue 计数（`iss` 标签），点开是三列 issue
-看板：等我行动 / 等报告者 / 最近关闭。只有报告者的回复会把线程拉回
-"等我"；第三方评论不会。点卡片同样进入/新建对应会话。
+每个监控仓库在侧边栏多一行缩进的 issue 计数（`iss` 标签，等我 / 等报告者 /
+待分诊），点开是四列 issue 看板：等我行动 / 等报告者 / 待分诊 / 最近关闭。
+待分诊列列出你还没被 assign、没被 @、也没评论过的最新 open issue，表头带
+**作者** 与 **关键字** 两个过滤框（与 PR 看板同款语义：只在宿主已抓取的候选池
+里过滤，不额外请求）；issue 没有 draft 概念，所以没有 draft 开关，也没有
+"I'll review" 按钮。只有报告者的回复会把线程拉回"等我"；第三方评论不会。
+点卡片同样进入/新建对应会话。
 
 状态迁移检测：当 PR 从"等作者"切到"等你"（作者回复 / 重新 request 你 review）时弹
 toast 提醒、侧边栏小部件闪烁；轮询间隔 1–30 分钟可配。

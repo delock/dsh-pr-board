@@ -66,6 +66,7 @@
    misplacement this fixes. */
 #pr-board-widget .pbw-rblock .pbw-ic1{grid-row:2;grid-column:3}
 #pr-board-widget .pbw-rblock .pbw-ic2{grid-row:2;grid-column:4}
+#pr-board-widget .pbw-rblock .pbw-ic3{grid-row:2;grid-column:6}
 #pr-board-widget .pbw-rblock .pbw-cell{display:inline-flex;justify-content:center;min-width:17px;padding:1px 4px;border-radius:8px;font-size:11px;font-weight:700;background:color-mix(in srgb,currentColor 10%,transparent)}
 #pr-board-widget .pbw-rblock .pbw-cell.me{color:#60a5fa}
 #pr-board-widget .pbw-rblock .pbw-cell.author{color:#fbbf24}
@@ -183,7 +184,7 @@
   var CTX = null;
 
   var CFG_KEY = "prboard.cfg", LAST_KEY = "prboard.last", BIND_KEY = "prboard.sessions";
-  var DEFAULTS = { repos: [], user: "", workspaces: {}, autoprompt: true, inactiveDays: 30, interval: 5, sort: { waiting_me: "new", waiting_author: "new" }, inbox: { drafts: true, author: "", keyword: "" }, stars: {} };
+  var DEFAULTS = { repos: [], user: "", workspaces: {}, autoprompt: true, inactiveDays: 30, interval: 5, sort: { waiting_me: "new", waiting_author: "new" }, inbox: { drafts: true, author: "", keyword: "" }, issueInbox: { author: "", keyword: "" }, stars: {} };
   var COLS = [
     { key: "waiting_me", name: "Waiting on me", color: "#60a5fa" },
     { key: "waiting_author", name: "Waiting on author", color: "#fbbf24" },
@@ -207,10 +208,12 @@
     "auto-merge": "Auto-merge armed",
     "auto-merge-blocked": "Auto-merge blocked (failing checks / branch)"
   };
-  // Issue board: support-queue vocabulary (three columns, no merge machinery).
+  // Issue board: support-queue vocabulary plus an Inbox column for triage
+  // (newest open issues with author/keyword filters — no merge machinery).
   var ISS_COLS = [
     { key: "waiting_me", name: "Waiting on me", color: "#60a5fa" },
     { key: "waiting_reporter", name: "Waiting on reporter", color: "#fbbf24" },
+    { key: "inbox", name: "Inbox", color: "#c4b5fd" },
     { key: "closed_recent", name: "Recently closed", color: "#94a3b8" }
   ];
   var ISS_REASONS = {
@@ -271,6 +274,13 @@
       drafts: ib.drafts !== false, // default: keep today's behaviour (drafts shown)
       author: typeof ib.author === "string" ? ib.author.slice(0, 80) : "",
       keyword: typeof ib.keyword === "string" ? ib.keyword.slice(0, 120) : ""
+    };
+    // The issue Inbox has its own filters (no draft switch — issues are never
+    // drafts) and is validated the same per-browser way.
+    var iib = c.issueInbox && typeof c.issueInbox === "object" ? c.issueInbox : {};
+    c.issueInbox = {
+      author: typeof iib.author === "string" ? iib.author.slice(0, 80) : "",
+      keyword: typeof iib.keyword === "string" ? iib.keyword.slice(0, 120) : ""
     };
     // Starred cards ("repo#N" -> 1): a focus helper like `sort`/`inbox`, so it
     // is per-browser and re-validated the same way.
@@ -1033,7 +1043,7 @@
     var isIssue = card.kind === "issue";
     var facts = [];
     var stateNames = isIssue
-      ? { waiting_me: "waiting on me", waiting_reporter: "waiting on reporter" }
+      ? { waiting_me: "waiting on me", waiting_reporter: "waiting on reporter", inbox: "untriaged" }
       : { waiting_me: "waiting on me", waiting_author: "waiting on author", ready_merge: "ready to merge", inbox: "untriaged" };
     var reasonMap = isIssue ? ISS_REASONS : REASONS;
     var fact = (stateNames[card.state] || card.state) + (reasonMap[card.reason] ? " — " + reasonMap[card.reason] : "");
@@ -1295,10 +1305,11 @@
         return;
       }
       var c = rd.counts;
-      var ic = rd.issueCounts || { waiting_me: 0, waiting_reporter: 0 };
+      var ic = rd.issueCounts || { waiting_me: 0, waiting_reporter: 0, inbox: 0 };
       // Two aligned rows in one grid: name | kind label (right-aligned against
       // the numbers) | four number columns. Issue numbers share the PR columns,
-      // so me/reporter sit directly under their PR counterparts.
+      // so me/reporter sit directly under their PR counterparts and the inbox
+      // count sits under the PR inbox; there is no issue "ready" concept.
       html += '<div class="pbw-rblock" data-widget-repo="' + esc(repo) + '" title="' + esc(repo) + ' pull requests">' +
         '<span class="pbw-name">' + esc(displayName(repo)) + statusMark(rd) + "</span>" +
         '<span class="pbw-kind" title="pull requests">pr</span>' +
@@ -1309,6 +1320,7 @@
         '<span class="pbw-kind pbw-kind-iss" data-widget-issues="' + esc(repo) + '" title="' + esc(repo) + ' issues">issue</span>' +
         '<span class="pbw-cell me pbw-ic1" data-widget-issues="' + esc(repo) + '" title="Issues waiting on me">' + ic.waiting_me + "</span>" +
         '<span class="pbw-cell author pbw-ic2" data-widget-issues="' + esc(repo) + '" title="Issues waiting on reporter">' + ic.waiting_reporter + "</span>" +
+        '<span class="pbw-cell inbox pbw-ic3" data-widget-issues="' + esc(repo) + '" title="New issues to triage">' + (typeof ic.inbox === "number" ? ic.inbox : 0) + "</span>" +
         "</div>";
     });
     // Global "mine" row: PRs I authored in every repo — my move / their move.
@@ -1367,7 +1379,9 @@
       meta += sizeHtml(c);
     }
     meta += "</div>";
-    var claim = colKey === "inbox"
+    // "I'll review" only makes sense for PRs: it requests a GitHub review.
+    // Issue Inbox cards have no reviewer slot, so they get no claim button.
+    var claim = colKey === "inbox" && c.kind !== "issue"
       ? '<button class="pbo-claim" data-claim="' + c.number + '">I&#39;ll review</button>' : "";
     // Two click zones: the #number anchor goes to GitHub (middle-click and
     // copy-link work natively), the rest of the card jumps into the session.
@@ -1393,20 +1407,32 @@
   }
 
   // ---------- inbox triage filters ----------
-  // Three controls sit at the right end of the Inbox header row, after
-  // "Inbox <n>": a draft switch plus two substring fields (author login, title
-  // keyword or PR number). They narrow the cards the host already delivered
-  // for this column — no extra `gh` search, so the candidate pool stays what
-  // the host fetched (its newest 100 open PRs). The header count turns into
-  // "shown/total" as soon as anything is hidden, so a zero is never mistaken
-  // for "no PRs". The fields are sized to the header's own height, so putting
-  // them inline costs no vertical space and keeps every column aligned.
-  var inboxRaw = []; // unfiltered inbox list from the last renderBoard() pass
+  // Two substring fields (author login, title keyword or number) sit at the
+  // right end of the Inbox header row, after "Inbox <n>"; the PR board adds a
+  // draft switch. They narrow the cards the host already delivered for this
+  // column — no extra `gh` search, so the candidate pool stays what the host
+  // fetched (its newest 100 open PRs / issues). The two boards keep separate
+  // filter state (cfg.inbox / cfg.issueInbox) because the interesting authors
+  // and keywords differ. The header count turns into "shown/total" as soon as
+  // anything is hidden, so a zero is never mistaken for "no items". The fields
+  // are sized to the header's own height, so putting them inline costs no
+  // vertical space and keeps every column aligned.
+  var inboxRaw = []; // unfiltered PR inbox list from the last renderBoard() pass
+  var issueInboxRaw = []; // unfiltered issue inbox list from the last renderBoard() pass
   var inboxSaveTimer = null;
 
+  function inboxFilters() {
+    if (boardMode === "issue") {
+      if (!cfg.issueInbox || typeof cfg.issueInbox !== "object") cfg.issueInbox = { author: "", keyword: "" };
+      return cfg.issueInbox;
+    }
+    return cfg.inbox || {};
+  }
+
   function inboxVisible(list) {
-    var f = cfg.inbox || {};
-    var drafts = f.drafts !== false;
+    var f = inboxFilters();
+    // Issues are never drafts, so the switch only exists on the PR board.
+    var drafts = boardMode !== "issue" && f.drafts !== false;
     var author = String(f.author || "").trim().replace(/^@+/, "").toLowerCase();
     var kw = String(f.keyword || "").trim().toLowerCase();
     if (drafts && !author && !kw) return list;
@@ -1463,11 +1489,15 @@
   }
 
   function filterBarHtml() {
-    var f = cfg.inbox;
-    return '<div class="pbo-col-filter">' +
-      '<label class="pbo-f-check" title="Include draft pull requests"><input type="checkbox" data-inbox-drafts' + (f.drafts !== false ? " checked" : "") + ">draft</label>" +
-      '<input class="pbo-f-input" type="text" data-inbox-author placeholder="@author" value="' + esc(f.author) + '" autocomplete="off" spellcheck="false" title="Only PRs by this author (login substring, @ optional)">' +
-      '<input class="pbo-f-input" type="text" data-inbox-keyword placeholder="keyword" value="' + esc(f.keyword) + '" autocomplete="off" spellcheck="false" title="Only PRs whose title contains this text (or whose number contains it)">' +
+    var issue = boardMode === "issue";
+    var f = inboxFilters();
+    var drafts = issue
+      ? ""
+      : '<label class="pbo-f-check" title="Include draft pull requests"><input type="checkbox" data-inbox-drafts' + (f.drafts !== false ? " checked" : "") + ">draft</label>";
+    var noun = issue ? "issues" : "PRs";
+    return '<div class="pbo-col-filter">' + drafts +
+      '<input class="pbo-f-input" type="text" data-inbox-author placeholder="@author" value="' + esc(f.author) + '" autocomplete="off" spellcheck="false" title="Only ' + noun + ' by this author (login substring, @ optional)">' +
+      '<input class="pbo-f-input" type="text" data-inbox-keyword placeholder="keyword" value="' + esc(f.keyword) + '" autocomplete="off" spellcheck="false" title="Only ' + noun + ' whose title contains this text (or whose number contains it)">' +
       "</div>";
   }
 
@@ -1476,11 +1506,12 @@
   function refreshInboxColumn() {
     var colEl = document.querySelector('#pbo-body .pbo-col[data-col="inbox"]');
     if (!colEl) return;
-    var shown = inboxVisible(inboxRaw);
+    var raw = boardMode === "issue" ? issueInboxRaw : inboxRaw;
+    var shown = inboxVisible(raw);
     var countEl = colEl.querySelector(".pbo-col-head .pbo-count");
-    if (countEl) countEl.innerHTML = countHtml(shown.length, inboxRaw.length);
+    if (countEl) countEl.innerHTML = countHtml(shown.length, raw.length);
     var listEl = colEl.querySelector(".pbo-col-list");
-    if (listEl) listEl.innerHTML = listHtml(shown, "inbox", inboxRaw.length > 0);
+    if (listEl) listEl.innerHTML = listHtml(shown, "inbox", raw.length > 0);
   }
 
   // Filters are a per-browser preference (like `sort`): localStorage only,
@@ -1558,9 +1589,9 @@
     }
     var html = status ? '<div class="pbo-loading" role="status" style="grid-column:1/-1;color:' +
       (snapshot.stale || snapshot.warning || snapshot.warnings && snapshot.warnings.length ? "#fbbf24" : "rgba(255,255,255,.65)") + '">' + esc(status) + "</div>" : "";
-    // The triage controls exist only on the PR board (the issue/mine boards have
-    // no inbox column) and live inside the Inbox header row.
-    var triage = !mineMode && !issueMode;
+    // The triage controls live inside the Inbox header row on both the PR and
+    // issue boards (the mine board has no inbox column).
+    var triage = !mineMode;
     // A poll can land while a filter input has focus + a caret: remember both
     // before the DOM replacement below, then hand them back after it.
     var ae = document.activeElement, caret = null;
@@ -1582,8 +1613,8 @@
           return dir === "old" ? a.whenTs - b.whenTs : b.whenTs - a.whenTs;
         });
       }
-      var isInbox = triage && col.key === "inbox";
-      if (isInbox) inboxRaw = list;
+      var isInbox = !mineMode && col.key === "inbox";
+      if (isInbox) { if (issueMode) issueInboxRaw = list; else inboxRaw = list; }
       var shown = isInbox ? inboxVisible(list) : list;
       var sortBtn = sortable
         ? '<button class="pbo-sort" data-sort="' + col.key + '" title="Toggle sort order">' + (dir === "old" ? "↑ old→new" : "↓ new→old") + "</button>"
@@ -1815,15 +1846,17 @@
         else if (cardEl.dataset && cardEl.dataset.url) window.open(cardEl.dataset.url, "_blank");
       }
     });
-    // Inbox triage filters: delegated, because the filter row is rebuilt by
+    // Inbox triage filters (PR and issue boards share the markup, each board
+    // keeps its own state): delegated, because the filter row is rebuilt by
     // every renderBoard(). Typing rewrites only the Inbox column's card list,
     // so the focused field and its caret survive.
     ov.addEventListener("input", function (e) {
       var t = e.target;
       if (!t || !t.hasAttribute) return;
+      var f = inboxFilters();
       if (t.hasAttribute("data-inbox-drafts")) cfg.inbox.drafts = !!t.checked;
-      else if (t.hasAttribute("data-inbox-author")) cfg.inbox.author = t.value;
-      else if (t.hasAttribute("data-inbox-keyword")) cfg.inbox.keyword = t.value;
+      else if (t.hasAttribute("data-inbox-author")) f.author = t.value;
+      else if (t.hasAttribute("data-inbox-keyword")) f.keyword = t.value;
       else return;
       refreshInboxColumn();
       saveInboxSoon();
