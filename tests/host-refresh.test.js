@@ -11,6 +11,8 @@ const source = (await readFile(new URL("../index.js", import.meta.url), "utf8"))
 // vm context needs the same functions in scope.
 const relevanceSource = (await readFile(new URL("../lib/relevance.js", import.meta.url), "utf8"))
   .replace(/^export /gm, "");
+const prioritySource = (await readFile(new URL("../lib/priority.js", import.meta.url), "utf8"))
+  .replace(/^export /gm, "");
 function host() {
   const ctx = vm.createContext({
     console, URL, Buffer, homedir: () => "/test", join: (...v) => v.join("/"),
@@ -18,6 +20,7 @@ function host() {
     readFile: async () => { throw new Error("no snapshot"); }, writeFile: async () => {},
   });
   vm.runInContext(relevanceSource, ctx);
+  vm.runInContext(prioritySource, ctx);
   vm.runInContext(source, ctx);
   return ctx;
 }
@@ -752,4 +755,86 @@ test("explicit relevanceModel route wins and an unparseable route skips the mode
   await vm.runInContext('collect("o/r", "me", 30, { relevanceModel: "no separator here" })', ctx);
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(seen.length, 1, "unparseable route never calls the model");
+});
+
+// ---------- waiting-on-me priority ----------
+
+test("priorityScore favours recent author activity, urgent reasons, small size and solo ownership; gates penalise CI red, conflicts and drafts", () => {
+  const ctx = host();
+  const score = vm.runInContext("priorityScore", ctx);
+  const nowMs = Date.now();
+  const base = { reason: "review-requested", lastActionTs: nowMs - 3600000, nowMs, lines: 120, othersEngaged: false, ci: "SUCCESS", mergeable: "MERGEABLE", isDraft: false };
+  const s0 = score(base);
+  assert.ok(s0.score >= 60 && s0.score <= 100);
+  assert.match(s0.why.join(" | "), /author active 1h ago/);
+  assert.match(s0.why.join(" | "), /small \(120 lines\)/);
+  assert.match(s0.why.join(" | "), /no other maintainer on it yet/);
+  // each factor moves the score the right way
+  assert.ok(score({ ...base, lastActionTs: nowMs - 3 * 86400000 }).score < s0.score, "stale author activity lowers it");
+  assert.ok(score({ ...base, reason: "re-request" }).score > s0.score, "re-request is more urgent");
+  assert.ok(score({ ...base, reason: "new-commits-after-approve" }).score < s0.score, "post-approval commits are less urgent");
+  assert.ok(score({ ...base, lines: 2000 }).score < s0.score, "large PRs drop");
+  assert.ok(score({ ...base, othersEngaged: true }).score < s0.score, "another maintainer on it lowers it");
+  assert.ok(score({ ...base, ci: "FAILURE" }).score < s0.score);
+  assert.ok(score({ ...base, mergeable: "CONFLICTING" }).score < s0.score);
+  assert.ok(score({ ...base, isDraft: true }).score < s0.score);
+  assert.equal(score({ ...base, lines: null }).parts.small, 0.5, "unknown size is neutral");
+  assert.match(score({ ...base, ci: "FAILURE", mergeable: "CONFLICTING" }).why.join(" | "), /CI red.*conflicts/);
+  assert.doesNotMatch(score({ ...base, lastActionTs: 0 }).why.join(" | "), /author active/, "no last action → no activity claim");
+});
+
+test("collect scores waiting_on_me cards only, with size, CI and other-maintainer facts from the same details", async () => {
+  const ctx = host();
+  const nowMs = Date.now();
+  const now = new Date(nowMs).toISOString();
+  const earlier = new Date(nowMs - 2 * 3600 * 1000).toISOString();
+  ctx.search = async (_repo, q) => {
+    if (q[0] === "review-requested:me") return [{ number: 10, updatedAt: now }, { number: 11, updatedAt: now }];
+    return [];
+  };
+  ctx.issueSearch = async () => [];
+  ctx.details = async () => Object.assign([
+    { number: 10, state: "OPEN", title: "solo small", author: { login: "alice" }, createdAt: earlier, updatedAt: now, isDraft: false, mergeable: "MERGEABLE", changedFiles: 2, additions: 30, deletions: 5,
+      reviews: { nodes: [] }, comments: { nodes: [{ author: { login: "alice" }, createdAt: now, body: "please look" }] },
+      commits: { nodes: [{ commit: { committedDate: now, statusCheckRollup: { state: "SUCCESS" } } }] } },
+    { number: 11, state: "OPEN", title: "contested big red", author: { login: "bob" }, createdAt: earlier, updatedAt: now, isDraft: false, mergeable: "CONFLICTING", changedFiles: 9, additions: 900, deletions: 200,
+      reviews: { nodes: [{ author: { login: "me" }, state: "CHANGES_REQUESTED", submittedAt: earlier, comments: { nodes: [] } }, { author: { login: "carol" }, state: "CHANGES_REQUESTED", submittedAt: now, comments: { nodes: [] } }] },
+      comments: { nodes: [] }, commits: { nodes: [{ commit: { committedDate: now, statusCheckRollup: { state: "FAILURE" } } }] } },
+  ], { failedNumbers: [], warnings: [] });
+  ctx.issueDetails = async () => Object.assign([], { failedNumbers: [], warnings: [] });
+  ctx.authorFetch = async () => new Map();
+  vm.runInContext("ghSearch = search; ghSearchIssues = issueSearch; ghDetails = details; ghIssueDetails = issueDetails; ghAuthorActivities = authorFetch", ctx);
+  const res = await vm.runInContext('collect("o/r", "me", 30, { relevanceModel: "off" })', ctx);
+  const wm = res.columns.waiting_me;
+  assert.equal(wm.length, 2);
+  assert.ok(wm[0].priority && wm[1].priority, "both waiting_on_me cards are scored");
+  assert.ok(wm[0].number === 10, "host order is by whenTs; scores ride along — check per number");
+  const byNum = Object.fromEntries(wm.map((c) => [c.number, c]));
+  assert.ok(byNum[10].priority.score > byNum[11].priority.score, "solo, small, green, mergeable beats contested, large, red, conflicting");
+  assert.equal(byNum[11].priority.parts.solo, 0, "carol reviewed after my last action");
+  assert.match(byNum[11].priority.why.join(" | "), /CI red/);
+  assert.match(byNum[11].priority.why.join(" | "), /conflicts/);
+  assert.match(byNum[11].priority.why.join(" | "), /large \(1100 lines\)/);
+  assert.equal(byNum[10].priority.parts.solo, 1);
+  for (const col of ["waiting_author", "ready_merge", "inbox", "merged"]) for (const c of res.columns[col]) assert.equal(c.priority, undefined, col + " cards carry no priority");
+});
+
+test("othersEngagedSince ignores the author and bots and only counts maintainer activity after my last action", () => {
+  const ctx = host();
+  const f = vm.runInContext("othersEngagedSince", ctx);
+  const d = {
+    author: { login: "alice" },
+    reviews: { nodes: [
+      { author: { login: "carol" }, submittedAt: "2026-01-01T00:00:00Z", comments: { nodes: [] } },
+      { author: { login: "me" }, submittedAt: "2026-01-02T00:00:00Z", comments: { nodes: [] } },
+      { author: { login: "ci[bot]" }, submittedAt: "2026-01-03T00:00:00Z", comments: { nodes: [] } },
+      { author: { login: "alice" }, submittedAt: "2026-01-04T00:00:00Z", comments: { nodes: [] } },
+    ] },
+    comments: { nodes: [{ author: { login: "alice" }, createdAt: "2026-01-05T00:00:00Z" }] },
+  };
+  assert.equal(f(d, "me"), false, "carol's review predates my action; author/bot do not count");
+  d.comments.nodes.push({ author: { login: "dave" }, createdAt: "2026-01-06T00:00:00Z" });
+  assert.equal(f(d, "me"), true, "a maintainer comment after my action counts");
+  d.reviews.nodes[1].comments.nodes.push({ author: { login: "me" }, createdAt: "2026-01-07T00:00:00Z" });
+  assert.equal(f(d, "me"), false, "my later thread reply moves my last action past dave's comment");
 });

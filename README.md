@@ -318,7 +318,45 @@ provider 上的便宜模型。
 re-render" 是一回事——所以让便宜、可解释的基线即时处理"熟作者"，让模型用一次
 调用处理语义和陌生作者。你可以用自己的历史离线回测两者，命令见上面的英文段落。
 
-## Update failures / 更新故障
+## Waiting-on-me priority / "等我行动"优先级
++
++The **Waiting on me** sort button cycles new→old → old→new → **★ priority**.
++In priority mode each card carries a 0–100 pill (hover for the reasons and
++the four components). The weights were set by replaying the reviewer's real
++handling order — every pair of PRs that were waiting at the same time, and
++which one got handled first (`scripts/backtest-priority.mjs`):
++
++| signal | agreement with the real order |
++|---|---|
++| author active recently (last push/comment) | 74% |
++| no other maintainer has engaged since my last action | 76% |
++| reason urgency (re-request > author replied > review requested > new commits after approval) | 70% |
++| small total size | 62% |
++| author affinity | 51% (coin flip) |
++| longest-waiting first (FIFO) | **27%** |
++
++So `priority = 0.40·activity + 0.25·urgency + 0.20·small + 0.15·solo`, then
++× 0.6 for CI red or conflicts and × 0.5 for drafts. Waiting time is
++deliberately not a main term: the long-waiting items were the *stuck* ones,
++not the preferred ones (the backtest cannot see historical CI/mergeable
++state, which is exactly what the gates cover). The shipped formula scores
++76% on the same pairs versus 74% for today's newest-first order — a
++refinement, not a revolution; the column's current order was already the
++best single rule for this reviewer.
++
++**等我行动**列的排序按钮在 new→old → old→new → **★ priority** 之间循环。
++priority 模式下每张卡片显示 0–100 的分数 pill（悬停看理由和四个分项）。权重来自
++对你真实处理顺序的回放——同一时刻都在等你的任意两个 PR，实际先处理了哪个
++（`scripts/backtest-priority.mjs`）：
++作者近期有动作 74%、没有其他 maintainer 介入 76%、reason 紧迫度 70%、体积小 62%、
++作者亲和度 51%（抛硬币）、FIFO 只有 **27%**。
++所以 `priority = 0.40·activity + 0.25·urgency + 0.20·small + 0.15·solo`，
++再对 CI 红/冲突 ×0.6、draft ×0.5。刻意不把等待时长当主项：等得久的是"卡住的"
++而不是"想先看的"（回测看不到历史 CI/mergeable 状态，门槛就是补这块）。同一批
++比较上，上线公式 76%，现在的最新优先 74%——是修正，不是革命；这一列现有的顺序
++本来就已经是这位 reviewer 最好的单一规则。
++
++## Update failures / 更新故障
 
 A GraphQL error in one PR's review timeline no longer discards the entire
 repository update. Healthy cards and Inbox still refresh; the affected PR is

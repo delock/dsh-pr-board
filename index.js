@@ -29,6 +29,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { readFile, writeFile } from "node:fs/promises";
 import { baselineRelevance, buildRerankPrompt, parseLlmRanking, mergeRerank, rerankHash, RERANK_TTL_MS, RERANK_TIMEOUT_MS, RERANK_MAX_TOKENS } from "./lib/relevance.js";
+import { priorityScore } from "./lib/priority.js";
 
 export const name = "pr-board";
 export const inject = ["webServer"];
@@ -809,6 +810,26 @@ function buildAuthorActivity(profile, itemStats, nowMs) {
   };
 }
 
+// True when a maintainer other than me (and not the author) reviewed or
+// commented after my last action — the PR is in someone else's hands too.
+function othersEngagedSince(d, me) {
+  const author = (d.author && d.author.login) || "";
+  let myLast = 0;
+  const others = [];
+  const note = (who, at) => {
+    if (!at) return;
+    if (who === me) myLast = Math.max(myLast, at);
+    else if (who && who !== author && !isBot(who)) others.push(at);
+  };
+  for (const rv of (d.reviews && d.reviews.nodes) || []) {
+    if (!rv) continue;
+    note(rv.author && rv.author.login, ts(rv.submittedAt));
+    for (const rc of (rv.comments && rv.comments.nodes) || []) if (rc) note(rc.author && rc.author.login, ts(rc.createdAt));
+  }
+  for (const cm of (d.comments && d.comments.nodes) || []) if (cm) note(cm.author && cm.author.login, ts(cm.createdAt));
+  return others.some((at) => at > myLast);
+}
+
 function card(pr, verdict, extra) {
   // CI rollup rides the last-commit lookup (single field, same batched query);
   // search-API cards (inbox/merged) simply carry no ci.
@@ -1061,7 +1082,17 @@ async function collect(repo, me, days, relevanceCfg) {
     }
     if (whenTs) when = new Date(whenTs).toISOString();
     prStatsByNum.set(d.number, authorItemStats(d, "pr"));
-    cols[verdict.state].push(card(d, verdict, { when, whenTs }));
+    const c = card(d, verdict, { when, whenTs });
+    // "Which waiting PR first" (lib/priority.js): the author's last action is
+    // exactly `whenTs` for this state, so the score rides the same fields.
+    if (verdict.state === "waiting_me") {
+      c.priority = priorityScore({
+        reason: verdict.reason, lastActionTs: whenTs, nowMs: Date.now(),
+        lines: typeof c.additions === "number" && typeof c.deletions === "number" ? c.additions + c.deletions : null,
+        othersEngaged: othersEngagedSince(d, me), ci: c.ci, mergeable: d.mergeable, isDraft: d.isDraft,
+      });
+    }
+    cols[verdict.state].push(c);
   }
 
   // inbox: newest open PRs I'm not involved in, up to INBOX_POOL deep (the

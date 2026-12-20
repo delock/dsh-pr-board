@@ -34,13 +34,15 @@ function harness(fetchImpl) {
     clearTimeout(id) { timers.delete(id); },
     renderRailBadge() {}, detectTransitions() {}, detectMineTransitions() {}, saveInboxSoon() {}
   });
-  const names = ["api", "timeAgo", "esc", "shortName", "displayName", "repoData", "currentRepo", "keepSnapshot", "mergeSnapshots", "snapshotStatus", "statusMark", "refresh", "renderWidget", "renderBoard", "loadingHtml", "pbNum", "sizeHtml", "formatDuration", "authorHtml", "cardHtml", "starKey", "isStarred", "toggleStar", "pruneMergedStars", "inboxFilters", "inboxVisible", "countHtml", "listHtml", "filterBarHtml", "relevanceOn", "relevanceScore", "inboxOrdered", "relevanceHtml", "syncedCfg"];
+  const names = ["api", "timeAgo", "esc", "shortName", "displayName", "repoData", "currentRepo", "keepSnapshot", "mergeSnapshots", "snapshotStatus", "statusMark", "refresh", "renderWidget", "renderBoard", "loadingHtml", "pbNum", "sizeHtml", "formatDuration", "authorHtml", "cardHtml", "starKey", "isStarred", "toggleStar", "pruneMergedStars", "inboxFilters", "inboxVisible", "countHtml", "listHtml", "filterBarHtml", "relevanceOn", "relevanceScore", "inboxOrdered", "relevanceHtml", "syncedCfg", "sortDir", "nextSortDir", "sortCompare", "priorityHtml"];
   vm.runInContext(names.map(clientFunction).join("\n"), ctx, { filename: "client-refresh.vm.js" });
   // SYNC_KEYS is a var, not a function: evaluate the real declaration so the
   // host-sync test checks the shipped list rather than a copy.
   const syncKeysDecl = source.match(/^  var SYNC_KEYS = \[.*?\];/m);
   assert.ok(syncKeysDecl, "Missing SYNC_KEYS declaration");
   vm.runInContext(syncKeysDecl[0], ctx);
+  // Sort-mode label/help tables are vars too.
+  vm.runInContext(source.match(/^  var SORT_LABEL = \{[^\n]*\};\n  var SORT_HELP = \{[^]*?\n  \};/m)[0], ctx);
   return { ctx, nodes, timers };
 }
 
@@ -432,3 +434,44 @@ test("the Inbox header warns when the host's model ranking is unavailable, only 
 });
 
 function plain(v) { return JSON.parse(JSON.stringify(v)); }
+
+// ---------- waiting-on-me priority sort ----------
+
+test("Waiting on me cycles new → old → priority; other sortable columns only toggle new/old", () => {
+  const { ctx } = harness();
+  assert.equal(ctx.nextSortDir("waiting_me", "new"), "old");
+  assert.equal(ctx.nextSortDir("waiting_me", "old"), "priority");
+  assert.equal(ctx.nextSortDir("waiting_me", "priority"), "new");
+  assert.equal(ctx.nextSortDir("waiting_author", "old"), "new");
+  assert.equal(ctx.sortDir("waiting_author"), "new");
+  ctx.cfg.sort = { waiting_me: "priority", waiting_author: "priority" };
+  assert.equal(ctx.sortDir("waiting_me"), "priority");
+  assert.equal(ctx.sortDir("waiting_author"), "new", "a stored 'priority' on an unscored column reads as new");
+});
+
+test("priority mode orders Waiting on me by score (then recency), shows the pill with reasons, and leaves other modes alone", () => {
+  const { ctx, nodes } = harness();
+  const cards = [
+    { number: 1, title: "stale but scored", author: "a", whenTs: 10, priority: { score: 80, parts: { activity: 0.9, urgency: 1, small: 0.8, solo: 1, gate: 1 }, why: ["author active 1h ago", "re-requested after changes"] } },
+    { number: 2, title: "fresh unscored", author: "b", whenTs: 90 },
+    { number: 3, title: "mid", author: "c", whenTs: 50, priority: { score: 45, parts: { activity: 0.3, urgency: 0.5, small: 0.5, solo: 0, gate: 0.6 }, why: ["CI red"] } },
+  ];
+  const cmp = ctx.sortCompare("priority");
+  assert.deepEqual(plain([cards[2], cards[1], cards[0]].sort(cmp).map((c) => c.number)), [1, 3, 2], "score desc, unscored last");
+  const a = { ...cards[0] }, b = { ...cards[0], whenTs: 20 };
+  assert.ok(cmp(a, b) > 0 && cmp(b, a) < 0, "equal score → more recent first");
+  ctx.cfg.sort = { waiting_me: "priority" };
+  ctx.data = good({ repos: [snapshot({ counts: { waiting_me: 3, waiting_author: 0, ready_merge: 0, inbox: 0 }, columns: { waiting_me: cards, merged: [] } })] });
+  ctx.renderBoard();
+  const html = nodes["pbo-body"].innerHTML;
+  assert.match(html, /★ priority/);
+  assert.match(html, /pbo-pri pbo-rel-hi|pbo-rel pbo-rel-hi pbo-pri/);
+  assert.match(html, /Priority 80\/100\nauthor active 1h ago\nre-requested after changes\nactivity 90 · urgency 100 · small 80 · solo 100/);
+  assert.match(html, /gate ×0.6/);
+  assert.ok(html.indexOf("stale but scored") < html.indexOf("mid") && html.indexOf("mid") < html.indexOf("fresh unscored"), "rendered in priority order");
+  ctx.cfg.sort = { waiting_me: "new" };
+  ctx.renderBoard();
+  assert.doesNotMatch(nodes["pbo-body"].innerHTML, /pbo-pri/, "no pill outside priority mode");
+  assert.match(nodes["pbo-body"].innerHTML, /↓ new→old/);
+  assert.ok(nodes["pbo-body"].innerHTML.indexOf("fresh unscored") < nodes["pbo-body"].innerHTML.indexOf("stale but scored"), "new mode is back to recency");
+});

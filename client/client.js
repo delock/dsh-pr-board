@@ -127,6 +127,7 @@
 #pr-board-overlay .pbo-rel-mid{background:rgba(252,211,77,.16);color:#fcd34d}
 #pr-board-overlay .pbo-rel-lo{background:rgba(139,148,158,.2);color:#8b949e}
 #pr-board-overlay .pbo-rel-llm{box-shadow:inset 0 0 0 1px rgba(196,181,253,.35)}
+#pr-board-overlay .pbo-pri{box-shadow:inset 0 0 0 1px rgba(96,165,250,.35)}
 #pr-board-overlay .pbo-rel-warn{flex:none;padding:0 5px;border-radius:6px;font-size:10.5px;font-weight:700;background:rgba(251,191,36,.18);color:#fcd34d;cursor:help;white-space:nowrap}
 #pr-board-overlay .pbo-col-list{display:flex;flex-direction:column;gap:8px;min-width:0}
 #pr-board-overlay .pbo-count .pbo-count-of{opacity:.8}
@@ -1450,6 +1451,7 @@
       (boardMode === "mine" && c.repo ? "<span>" + esc(shortName(c.repo)) + "</span>" : "") +
       authorHtml(c, colKey) +
       (colKey === "inbox" ? relevanceHtml(c) : "") +
+      priorityHtml(c, colKey) +
       (c.when ? "<span>" + esc(timeAgo(c.when)) + "</span>" : "");
     if (colKey !== "merged" && colKey !== "closed_recent" && c.reason && reasons[c.reason]) meta += '<span class="pbo-reason">' + esc(reasons[c.reason]) + '</span>';
     if (c.kind !== "issue") {
@@ -1733,17 +1735,13 @@
       });
       // First two columns support client-side sort toggling (new→old / old→new); others stay new→old
       var sortable = col.key === "waiting_me" || col.key === "waiting_author" || col.key === "waiting_reporter" || col.key === "waiting_others";
-      var dir = (cfg.sort && cfg.sort[col.key]) || "new";
-      if (sortable) {
-        list = list.slice().sort(function (a, b) {
-          return dir === "old" ? a.whenTs - b.whenTs : b.whenTs - a.whenTs;
-        });
-      }
+      var dir = sortDir(col.key);
+      if (sortable) list = list.slice().sort(sortCompare(dir));
       var isInbox = !mineMode && col.key === "inbox";
       if (isInbox) { if (issueMode) issueInboxRaw = list; else inboxRaw = list; }
       var shown = isInbox ? inboxOrdered(inboxVisible(list)) : list;
       var sortBtn = sortable
-        ? '<button class="pbo-sort" data-sort="' + col.key + '" title="Toggle sort order">' + (dir === "old" ? "↑ old→new" : "↓ new→old") + "</button>"
+        ? '<button class="pbo-sort" data-sort="' + col.key + '" title="' + esc(SORT_HELP[dir]) + '">' + SORT_LABEL[dir] + "</button>"
         : "";
       html += '<div class="pbo-col" data-col="' + col.key + '"><div class="pbo-col-head"><i style="background:' + col.color + '"></i>' +
         col.name + ' <span class="pbo-count">' + (isInbox ? countHtml(shown.length, list.length) : list.length) + "</span>" +
@@ -1757,6 +1755,49 @@
         try { back.focus(); back.setSelectionRange(caret, caret); } catch (e) { back.focus(); }
       }
     }
+  }
+
+  // ---------- Waiting-on-me priority ----------
+  // Column sort modes: new→old (default), old→new, and — for "waiting on me"
+  // only — "priority": the host's score of which waiting PR to open first
+  // (author activity, reason urgency, size, no other maintainer, CI/conflict/
+  // draft gates). Weights come from the handling-order backtest.
+  var SORT_LABEL = { new: "↓ new→old", old: "↑ old→new", priority: "★ priority" };
+  var SORT_HELP = {
+    new: "Newest activity first (click: oldest first)",
+    old: "Oldest activity first (click: newest first, or priority on Waiting on me)",
+    priority: "Priority: author activity, reason urgency, size, whether another maintainer is on it, CI/conflict/draft gates (click: newest first)"
+  };
+  function sortDir(key) {
+    var d = (cfg.sort && cfg.sort[key]) || "new";
+    if (d === "priority" && key !== "waiting_me") return "new"; // only that column is scored
+    return d;
+  }
+  function nextSortDir(key, d) {
+    if (d === "new") return "old";
+    if (d === "old") return key === "waiting_me" ? "priority" : "new";
+    return "new";
+  }
+  function sortCompare(dir) {
+    return function (a, b) {
+      if (dir === "priority") {
+        var sa = (a.priority && a.priority.score) || 0, sb = (b.priority && b.priority.score) || 0;
+        if (sb !== sa) return sb - sa;
+      }
+      return dir === "old" ? a.whenTs - b.whenTs : b.whenTs - a.whenTs;
+    };
+  }
+  function priorityHtml(c, colKey) {
+    var p = c.priority;
+    if (!p || colKey !== "waiting_me" || boardMode !== "pr" || sortDir("waiting_me") !== "priority") return "";
+    var pct = p.score;
+    var tier = pct >= 70 ? "hi" : (pct >= 45 ? "mid" : "lo");
+    var parts = p.parts || {};
+    var lines = ["Priority " + pct + "/100"].concat(p.why || []);
+    lines.push("activity " + Math.round((parts.activity || 0) * 100) + " · urgency " + Math.round((parts.urgency || 0) * 100) +
+      " · small " + Math.round((parts.small || 0) * 100) + " · solo " + Math.round((parts.solo || 0) * 100) +
+      ((parts.gate || 1) < 1 ? " · gate ×" + parts.gate : ""));
+    return '<span class="pbo-rel pbo-rel-' + tier + ' pbo-pri" title="' + esc(lines.join("\n")) + '"><i></i>' + pct + "</span>";
   }
 
   // Add a repository to the watch list (widget + and board tab + both land here)
@@ -1945,7 +1986,7 @@
       if (sortEl) {
         var sortKey = sortEl.getAttribute("data-sort");
         cfg.sort = cfg.sort || {};
-        cfg.sort[sortKey] = cfg.sort[sortKey] === "old" ? "new" : "old";
+        cfg.sort[sortKey] = nextSortDir(sortKey, cfg.sort[sortKey]);
         saveCfg();
         renderBoard();
         return;
