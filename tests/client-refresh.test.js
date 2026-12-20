@@ -34,7 +34,7 @@ function harness(fetchImpl) {
     clearTimeout(id) { timers.delete(id); },
     renderRailBadge() {}, detectTransitions() {}, detectMineTransitions() {}, saveInboxSoon() {}
   });
-  const names = ["api", "timeAgo", "esc", "shortName", "displayName", "repoData", "currentRepo", "keepSnapshot", "mergeSnapshots", "snapshotStatus", "statusMark", "refresh", "renderWidget", "renderBoard", "loadingHtml", "pbNum", "sizeHtml", "cardHtml", "starKey", "isStarred", "toggleStar", "pruneMergedStars", "inboxFilters", "inboxVisible", "countHtml", "listHtml", "filterBarHtml"];
+  const names = ["api", "timeAgo", "esc", "shortName", "displayName", "repoData", "currentRepo", "keepSnapshot", "mergeSnapshots", "snapshotStatus", "statusMark", "refresh", "renderWidget", "renderBoard", "loadingHtml", "pbNum", "sizeHtml", "formatDuration", "authorHtml", "cardHtml", "starKey", "isStarred", "toggleStar", "pruneMergedStars", "inboxFilters", "inboxVisible", "countHtml", "listHtml", "filterBarHtml"];
   vm.runInContext(names.map(clientFunction).join("\n"), ctx, { filename: "client-refresh.vm.js" });
   return { ctx, nodes, timers };
 }
@@ -292,4 +292,61 @@ test("partial review data cards carry a badge instead of disappearing", () => {
   const card = { repo, number: 8, kind: "pr", title: "reviewed PR", author: "a", url: "https://example.com/8", whenTs: 1 };
   assert.match(ctx.cardHtml(Object.assign({}, card, { partial: true }), "waiting_me"), /review data partial/);
   assert.doesNotMatch(ctx.cardHtml(Object.assign({}, card, { partial: false }), "waiting_me"), /review data partial/);
+});
+
+test("author responsiveness indicator tints @author on involved columns only with tooltip details", () => {
+  const { ctx } = harness();
+  const base = { repo, number: 12, kind: "pr", title: "Fix race", author: "alice", url: "https://example.com/12", whenTs: 1 };
+
+  // Cards without authorActivity keep plain @author markup.
+  const plainHtml = ctx.cardHtml(base, "waiting_me");
+  assert.match(plainHtml, /<span>@alice<\/span>/);
+  assert.doesNotMatch(plainHtml, /pbo-author/);
+
+  // Fast tier on waiting_me / waiting_author tints @author + GitHub & per-PR turnaround tooltip (no dot glyph).
+  const fastCard = Object.assign({}, base, {
+    authorActivity: {
+      tier: "fast", daysSinceActive: 0, activeDays30: 22, total30: 96,
+      status: null, replyMs: 2 * 3600 * 1000, replyRounds: 2, itemLastTs: Date.now() - 3 * 3600 * 1000
+    }
+  });
+  const fastHtml = ctx.cardHtml(fastCard, "waiting_author");
+  assert.match(fastHtml, /pbo-author pbo-act-fast/);
+  assert.doesNotMatch(fastHtml, /pbo-act-dot/);
+  assert.match(fastHtml, /Likely fast reply/);
+  assert.match(fastHtml, /active today · 22\/30d \(96 contributions\)/);
+  assert.match(fastHtml, /This PR: typical reply ~2h \(2 rounds\)/);
+
+  // Busy tier renders orange handle + busy pill + status message and expiry date.
+  const busyCard = Object.assign({}, base, {
+    authorActivity: {
+      tier: "busy", daysSinceActive: 2, activeDays30: 15, total30: 40,
+      status: { busy: true, message: "On vacation", emoji: "", expiresAt: "2026-12-20T00:00:00Z" },
+      replyMs: null, replyRounds: 0, itemLastTs: 0
+    }
+  });
+  const busyHtml = ctx.cardHtml(busyCard, "waiting_me");
+  assert.match(busyHtml, /pbo-author pbo-act-busy/);
+  assert.match(busyHtml, /pbo-act-busy-tag">busy</);
+  assert.match(busyHtml, /On vacation \(until 2026-12-20\)/);
+
+  // Slow tier with zero public contributions notes private-repo caveat cleanly.
+  const slowCard = Object.assign({}, base, {
+    kind: "issue",
+    authorActivity: {
+      tier: "slow", daysSinceActive: null, activeDays30: 0, total30: 0,
+      status: null, replyMs: 45 * 60 * 1000, replyRounds: 1, itemLastTs: 0
+    }
+  });
+  const slowHtml = ctx.cardHtml(slowCard, "waiting_reporter");
+  assert.match(slowHtml, /pbo-author pbo-act-slow/);
+  assert.match(slowHtml, /no public contributions in 30d \(may work in private repos\)/);
+  assert.match(slowHtml, /This issue: typical reply ~45m \(1 round\)/);
+
+  // Inbox, merged, closed_recent, and mine mode never show the indicator.
+  for (const col of ["inbox", "merged", "closed_recent"]) {
+    assert.doesNotMatch(ctx.cardHtml(fastCard, col), /pbo-author/);
+  }
+  ctx.boardMode = "mine";
+  assert.doesNotMatch(ctx.cardHtml(fastCard, "waiting_me"), /pbo-author/);
 });

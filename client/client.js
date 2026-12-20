@@ -134,6 +134,15 @@
 #pr-board-overlay .pbo-badge-cipass{padding:0 6px;border-radius:6px;font-size:11px;background:rgba(52,211,153,.2);color:#6ee7b7}
 #pr-board-overlay .pbo-badge-draft{padding:0 6px;border-radius:6px;font-size:11px;background:rgba(148,163,184,.25);color:#cbd5e1}
 #pr-board-overlay .pbo-badge-partial{padding:0 6px;border-radius:6px;font-size:11px;background:rgba(251,191,36,.18);color:#fcd34d}
+/* Author responsiveness tint on involved cards: colors @author directly
+   instead of adding a dot glyph (green = fast, amber = few days, muted gray =
+   slow / no recent public activity, orange + busy tag = GitHub Busy/OOO). */
+#pr-board-overlay .pbo-author{display:inline-flex;align-items:center;gap:4px;font-weight:500}
+#pr-board-overlay .pbo-act-fast{color:#6ee7b7}
+#pr-board-overlay .pbo-act-moderate{color:#fcd34d}
+#pr-board-overlay .pbo-act-slow{color:#8b949e}
+#pr-board-overlay .pbo-act-busy{color:#fb923c}
+#pr-board-overlay .pbo-act-busy-tag{font-style:normal;padding:0 4px;border-radius:4px;font-size:10px;font-weight:600;background:rgba(251,146,60,.28);color:#fdba74}
 /* PR size stats (GitHub diffstat style), right end of the meta row. The red
    side carries the tuned 11.5px / +0.5px offset agreed on in the mockup
    (docs/size-mockup.html) — optical balance vs the green figures. */
@@ -1363,11 +1372,68 @@
       '<span class="pb-del">-' + pbNum(c.deletions || 0) + "</span></span>";
   }
 
+  function formatDuration(ms) {
+    if (!(ms > 0) || !isFinite(ms)) return "";
+    var mins = Math.max(1, Math.round(ms / 60000));
+    if (mins < 60) return mins + "m";
+    var hrs = Math.round(mins / 60);
+    if (hrs < 48) return hrs + "h";
+    return Math.round(hrs / 24) + "d";
+  }
+
+  // Author responsiveness tint + tooltip on involved columns only (never Inbox,
+  // Merged, Recently closed, or Mine). Powered by the host's cached 30-day
+  // GitHub contribution calendar, Busy status, and this PR/issue's own rounds.
+  function authorHtml(c, colKey) {
+    var handle = "@" + esc(c.author);
+    var a = c.authorActivity;
+    if (!a || !c.author || boardMode === "mine" || colKey === "inbox" || colKey === "merged" || colKey === "closed_recent") {
+      return "<span>" + handle + "</span>";
+    }
+    var tier = a.tier === "fast" || a.tier === "moderate" || a.tier === "busy" ? a.tier : "slow";
+    var lines = [];
+    if (tier === "busy") {
+      var msg = a.status && a.status.message ? ": " + a.status.message : "";
+      var until = a.status && a.status.expiresAt ? " (until " + String(a.status.expiresAt).slice(0, 10) + ")" : "";
+      lines.push("Busy / limited availability" + msg + until);
+    } else if (tier === "fast") {
+      lines.push("Likely fast reply (~hours\u20131d)");
+    } else if (tier === "moderate") {
+      lines.push("Likely reply in a few days");
+    } else {
+      lines.push("May reply slowly (low recent public GitHub activity)");
+    }
+    if (a.total30 > 0 || a.daysSinceActive != null) {
+      var recency = a.daysSinceActive === 0 ? "today"
+        : (a.daysSinceActive === 1 ? "yesterday"
+          : (a.daysSinceActive != null ? a.daysSinceActive + "d ago" : "recently"));
+      lines.push("GitHub: active " + recency + " \u00b7 " + (a.activeDays30 || 0) + "/30d (" + (a.total30 || 0) + " contributions)");
+    } else {
+      lines.push("GitHub: no public contributions in 30d (may work in private repos)");
+    }
+    if (a.status && a.status.message && tier !== "busy") {
+      lines.push("Status: " + a.status.message);
+    }
+    var itemParts = [];
+    if (a.replyMs != null && a.replyRounds > 0) {
+      itemParts.push("typical reply ~" + formatDuration(a.replyMs) + " (" + a.replyRounds + (a.replyRounds === 1 ? " round" : " rounds") + ")");
+    }
+    if (a.itemLastTs > 0) {
+      itemParts.push("author last touched " + timeAgo(new Date(a.itemLastTs).toISOString()));
+    }
+    if (itemParts.length) {
+      lines.push((c.kind === "issue" ? "This issue: " : "This PR: ") + itemParts.join(" \u00b7 "));
+    }
+    var busyTag = tier === "busy" ? '<em class="pbo-act-busy-tag">busy</em>' : "";
+    return '<span class="pbo-author pbo-act-' + tier + '" title="' + esc(lines.join("\n")) + '">' +
+      handle + busyTag + "</span>";
+  }
+
   function cardHtml(c, colKey) {
     var reasons = c.kind === "issue" ? ISS_REASONS : (boardMode === "mine" ? MINE_REASONS : REASONS);
     var meta = '<div class="pbo-meta">' +
       (boardMode === "mine" && c.repo ? "<span>" + esc(shortName(c.repo)) + "</span>" : "") +
-      "<span>@" + esc(c.author) + "</span>" +
+      authorHtml(c, colKey) +
       (c.when ? "<span>" + esc(timeAgo(c.when)) + "</span>" : "");
     if (colKey !== "merged" && colKey !== "closed_recent" && c.reason && reasons[c.reason]) meta += '<span class="pbo-reason">' + esc(reasons[c.reason]) + '</span>';
     if (c.kind !== "issue") {

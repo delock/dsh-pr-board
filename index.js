@@ -280,6 +280,180 @@ const ISSUE_FIELDS = [
   "comments(last:10) { nodes { author { login } createdAt body } }",
 ].join("\n");
 
+// Author responsiveness enrichment (Scheme A): batched GraphQL lookup of
+// 30-day contribution calendar + Busy/OOO status for unique non-bot authors
+// on involved PR/issue columns. Cached per login (45 min TTL) and deduplicated
+// across concurrent repo refreshes; failures degrade silently without warning
+// or blocking the board.
+const AUTHOR_FIELDS = [
+  "login",
+  "status { emoji message indicatesLimitedAvailability expiresAt }",
+  "contributionsCollection(from:$from,to:$to) {",
+  "  restrictedContributionsCount latestRestrictedContributionDate",
+  "  contributionCalendar { totalContributions weeks { contributionDays { date contributionCount } } }",
+  "}",
+].join("\n");
+
+const authorCache = new Map(); // loginLower -> { at, data: summary | null }
+const authorInFlight = new Map(); // loginLower -> Promise<summary | null>
+const AUTHOR_TTL_MS = 45 * 60 * 1000;
+const AUTHOR_CHUNK = 6;
+const AUTHOR_WINDOW_DAYS = 30;
+const AUTHOR_CACHE_CAP = 500;
+
+function daysSinceDate(isoDate, nowMs) {
+  if (!isoDate || !/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) return null;
+  const todayIso = new Date(nowMs).toISOString().slice(0, 10);
+  const diff = Math.round((Date.parse(todayIso + "T00:00:00Z") - Date.parse(isoDate + "T00:00:00Z")) / 86400000);
+  return Number.isFinite(diff) ? Math.max(0, diff) : null;
+}
+
+function summarizeAuthorProfile(user, nowMs) {
+  const cc = user && user.contributionsCollection;
+  const weeks = (cc && cc.contributionCalendar && Array.isArray(cc.contributionCalendar.weeks))
+    ? cc.contributionCalendar.weeks : [];
+  const days = [];
+  for (const w of weeks) {
+    for (const d of (w && Array.isArray(w.contributionDays) ? w.contributionDays : [])) {
+      if (d && typeof d.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d.date)) {
+        days.push({ date: d.date, count: Math.max(0, Number(d.contributionCount) || 0) });
+      }
+    }
+  }
+  days.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  const w30 = days.slice(-AUTHOR_WINDOW_DAYS);
+  const w14 = days.slice(-14);
+  const w7 = days.slice(-7);
+  const activeDays30 = w30.filter((d) => d.count > 0).length;
+  const activeDays14 = w14.filter((d) => d.count > 0).length;
+  const activeDays7 = w7.filter((d) => d.count > 0).length;
+  const total30 = cc && cc.contributionCalendar && typeof cc.contributionCalendar.totalContributions === "number"
+    ? cc.contributionCalendar.totalContributions
+    : w30.reduce((s, d) => s + d.count, 0);
+  let lastCalDate = "";
+  for (let i = days.length - 1; i >= 0; i--) {
+    if (days[i].count > 0) { lastCalDate = days[i].date; break; }
+  }
+  const lastRestricted = cc && typeof cc.latestRestrictedContributionDate === "string"
+    ? cc.latestRestrictedContributionDate.slice(0, 10) : "";
+  const lastActiveDate = lastCalDate && lastRestricted
+    ? (lastRestricted > lastCalDate ? lastRestricted : lastCalDate)
+    : (lastCalDate || lastRestricted);
+  let status = null;
+  const st = user && user.status;
+  if (st && (!st.expiresAt || !ts(st.expiresAt) || ts(st.expiresAt) > nowMs)) {
+    const busy = !!st.indicatesLimitedAvailability;
+    const message = String(st.message || "").trim().slice(0, 80);
+    const emoji = String(st.emoji || "").trim().slice(0, 32);
+    if (busy || message || emoji) status = { busy, message, emoji, expiresAt: st.expiresAt || "" };
+  }
+  return {
+    lastActiveDate,
+    activeDays7,
+    activeDays14,
+    activeDays30,
+    total30,
+    hasPrivate: !!(cc && cc.restrictedContributionsCount > 0),
+    status,
+  };
+}
+
+function pruneAuthorCache(nowMs) {
+  if (authorCache.size <= AUTHOR_CACHE_CAP) return;
+  for (const [k, v] of authorCache) {
+    if (nowMs - v.at >= AUTHOR_TTL_MS) authorCache.delete(k);
+  }
+  if (authorCache.size <= AUTHOR_CACHE_CAP) return;
+  const oldest = [...authorCache.entries()].sort((a, b) => a[1].at - b[1].at);
+  for (const [k] of oldest.slice(0, authorCache.size - AUTHOR_CACHE_CAP)) authorCache.delete(k);
+}
+
+async function ghAuthorActivities(logins) {
+  const out = new Map();
+  const seen = new Set();
+  const pending = [];
+  const missing = [];
+  const nowMs = Date.now();
+  for (const raw of logins || []) {
+    const login = String(raw || "").trim();
+    if (!login || isBot(login) || !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(login)) continue;
+    const key = login.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const hit = authorCache.get(key);
+    if (hit && nowMs - hit.at < AUTHOR_TTL_MS) { out.set(key, hit.data); continue; }
+    const inflight = authorInFlight.get(key);
+    if (inflight) { pending.push([key, inflight]); continue; }
+    missing.push({ key, login });
+  }
+  if (missing.length) {
+    // Register single-flight promises synchronously before any await so
+    // concurrent repo cycles share one GraphQL fetch per author.
+    const deferred = new Map();
+    for (const u of missing) {
+      let resolve;
+      const promise = new Promise((r) => { resolve = r; });
+      deferred.set(u.key, { resolve, settled: false });
+      authorInFlight.set(u.key, promise);
+    }
+    const settle = (key, val) => {
+      const d = deferred.get(key);
+      if (d && !d.settled) { d.settled = true; d.resolve(val); }
+      authorInFlight.delete(key);
+    };
+    const fetchNow = Date.now();
+    const from = new Date(fetchNow - AUTHOR_WINDOW_DAYS * 86400 * 1000).toISOString();
+    const to = new Date(fetchNow).toISOString();
+    for (let i = 0; i < missing.length; i += AUTHOR_CHUNK) {
+      const chunk = missing.slice(i, i + AUTHOR_CHUNK);
+      try {
+        const varDecls = ["$from:DateTime!", "$to:DateTime!", ...chunk.map((_, j) => `$u${j}:String!`)].join(",");
+        const aliases = chunk.map((_, j) => `u${j}: user(login:$u${j}){\n${AUTHOR_FIELDS}\n}`).join("\n");
+        const query = `query(${varDecls}){\n${aliases}\n}`;
+        const args = ["api", "graphql", "-f", `query=${query}`, "-F", `from=${from}`, "-F", `to=${to}`];
+        for (let j = 0; j < chunk.length; j++) args.push("-F", `u${j}=${chunk[j].login}`);
+        const r = await gh(args, 25000);
+        let data = null;
+        try { data = JSON.parse(r.stdout); } catch (e) { data = null; }
+        const root = data && data.data;
+        const errors = Array.isArray(data && data.errors) ? data.errors : [];
+        const notFound = new Set();
+        for (const e of errors) {
+          const p = e && e.path;
+          const m = e && e.type === "NOT_FOUND" && Array.isArray(p) && p.length === 1 && /^u(\d+)$/.exec(String(p[0]));
+          if (m) notFound.add(Number(m[1]));
+        }
+        if (root && typeof root === "object") {
+          for (let j = 0; j < chunk.length; j++) {
+            const node = root["u" + j];
+            if (node && node.contributionsCollection) {
+              const summary = summarizeAuthorProfile(node, fetchNow);
+              authorCache.set(chunk[j].key, { at: fetchNow, data: summary });
+              out.set(chunk[j].key, summary);
+              settle(chunk[j].key, summary);
+            } else if (notFound.has(j)) {
+              authorCache.set(chunk[j].key, { at: fetchNow, data: null });
+              out.set(chunk[j].key, null);
+              settle(chunk[j].key, null);
+            } else {
+              settle(chunk[j].key, null);
+            }
+          }
+        }
+      } catch (e) {
+        // Silent degradation: never fail or warn on the PR board over optional author metadata.
+      } finally {
+        for (const u of chunk) settle(u.key, null);
+      }
+    }
+    pruneAuthorCache(fetchNow);
+  }
+  for (const [key, promise] of pending) {
+    try { out.set(key, await promise); } catch (e) { out.set(key, null); }
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------- host: state machine
 
 function ts(v) {
@@ -506,6 +680,132 @@ function classifyMine(d, me) {
   return { state: "waiting_others", reason: "re-review", whenTs: myLast };
 }
 
+// Zero-cost per-item responsiveness stats derived from the GraphQL timeline we
+// already fetched: when the author last touched this PR/issue and their median
+// observed turnaround time (reviewer comment/review → author response/commit).
+function authorItemStats(item, kind, nowMs) {
+  const author = (item && item.author && item.author.login) || "";
+  if (!author || isBot(author)) return null;
+  const now = nowMs || Date.now();
+  let authorLastTs = ts(item.createdAt);
+  const events = [];
+
+  if (kind === "pr") {
+    const lastCommitTs = ts(item.commits && item.commits.nodes && item.commits.nodes[0] && item.commits.nodes[0].commit && item.commits.nodes[0].commit.committedDate);
+    if (lastCommitTs > 0 && lastCommitTs <= now + 60000) {
+      authorLastTs = Math.max(authorLastTs, lastCommitTs);
+      events.push({ ts: lastCommitTs, side: "author" });
+    }
+    for (const rv of (item.reviews && item.reviews.nodes) || []) {
+      if (!rv) continue;
+      const rvWho = rv.author && rv.author.login;
+      const rvAt = ts(rv.submittedAt);
+      if (rvAt && rv.state !== "PENDING") {
+        if (rvWho === author) {
+          authorLastTs = Math.max(authorLastTs, rvAt);
+          events.push({ ts: rvAt, side: "author" });
+        } else if (!isBot(rvWho) && rv.state !== "APPROVED" && rv.state !== "DISMISSED") {
+          events.push({ ts: rvAt, side: "other" });
+        }
+      }
+      for (const rc of (rv.comments && rv.comments.nodes) || []) {
+        if (!rc || !substantial(rc.body)) continue;
+        const rcWho = rc.author && rc.author.login;
+        const rcAt = ts(rc.createdAt);
+        if (!rcAt) continue;
+        // Pending review comments are invisible to the author until submitted.
+        const visibleAt = rvAt && rcWho === rvWho && rcAt < rvAt ? rvAt : rcAt;
+        if (rcWho === author) {
+          authorLastTs = Math.max(authorLastTs, visibleAt);
+          events.push({ ts: visibleAt, side: "author" });
+        } else if (!isBot(rcWho)) {
+          events.push({ ts: visibleAt, side: "other" });
+        }
+      }
+    }
+  }
+
+  for (const c of (item.comments && item.comments.nodes) || []) {
+    if (!c || !substantial(c.body)) continue;
+    const cWho = c.author && c.author.login;
+    const cAt = ts(c.createdAt);
+    if (!cAt) continue;
+    if (cWho === author) {
+      authorLastTs = Math.max(authorLastTs, cAt);
+      events.push({ ts: cAt, side: "author" });
+    } else if (!isBot(cWho)) {
+      events.push({ ts: cAt, side: "other" });
+    }
+  }
+
+  events.sort((a, b) => a.ts - b.ts);
+  let pendingSince = 0;
+  const deltas = [];
+  for (const e of events) {
+    if (e.side === "other") {
+      if (!pendingSince) pendingSince = e.ts;
+    } else if (e.side === "author" && pendingSince && e.ts > pendingSince) {
+      deltas.push(e.ts - pendingSince);
+      pendingSince = 0;
+    }
+  }
+  let replyMs = null;
+  if (deltas.length) {
+    deltas.sort((a, b) => a - b);
+    const mid = Math.floor(deltas.length / 2);
+    replyMs = deltas.length % 2 ? deltas[mid] : Math.round((deltas[mid - 1] + deltas[mid]) / 2);
+  }
+  return { authorLastTs, replyMs, replyRounds: deltas.length };
+}
+
+function buildAuthorActivity(profile, itemStats, nowMs) {
+  if (!profile) return null;
+  const now = nowMs || Date.now();
+  const daysSinceActive = daysSinceDate(profile.lastActiveDate, now);
+  const itemLastTs = (itemStats && itemStats.authorLastTs) || 0;
+  const itemAgeHours = itemLastTs > 0 ? Math.max(0, (now - itemLastTs) / 3600000) : null;
+  const itemAgeDays = itemAgeHours != null ? Math.floor(itemAgeHours / 24) : null;
+  const effectiveDays = daysSinceActive != null && itemAgeDays != null
+    ? Math.min(daysSinceActive, itemAgeDays)
+    : (daysSinceActive != null ? daysSinceActive : itemAgeDays);
+  const st = profile.status && (!profile.status.expiresAt || !ts(profile.status.expiresAt) || ts(profile.status.expiresAt) > now)
+    ? profile.status : null;
+
+  const fastRecent = effectiveDays != null && (
+    (effectiveDays <= 2 && (
+      profile.activeDays14 >= 6 ||
+      profile.activeDays7 >= 3 ||
+      (itemAgeHours != null && itemAgeHours <= 24) ||
+      (itemStats && itemStats.replyMs != null && itemStats.replyMs <= 24 * 3600 * 1000)
+    )) ||
+    // Regular weekday developer checked on Monday morning (Fri → Mon = 3d).
+    (effectiveDays <= 3 && profile.activeDays14 >= 8)
+  );
+
+  let tier = "slow";
+  if (st && st.busy) tier = "busy";
+  else if (fastRecent) tier = "fast";
+  else if (
+    (effectiveDays != null && effectiveDays <= 10) ||
+    (effectiveDays != null && effectiveDays <= 14 && profile.activeDays30 >= 4)
+  ) tier = "moderate";
+
+  return {
+    tier,
+    lastActiveDate: profile.lastActiveDate || "",
+    daysSinceActive,
+    activeDays7: profile.activeDays7,
+    activeDays14: profile.activeDays14,
+    activeDays30: profile.activeDays30,
+    total30: profile.total30,
+    hasPrivate: !!profile.hasPrivate,
+    status: st ? { busy: !!st.busy, message: st.message || "", emoji: st.emoji || "", expiresAt: st.expiresAt || "" } : null,
+    replyMs: itemStats && itemStats.replyMs != null ? itemStats.replyMs : null,
+    replyRounds: itemStats ? itemStats.replyRounds : 0,
+    itemLastTs,
+  };
+}
+
 function card(pr, verdict, extra) {
   // CI rollup rides the last-commit lookup (single field, same batched query);
   // search-API cards (inbox/merged) simply carry no ci.
@@ -594,6 +894,7 @@ async function collect(repo, me, days) {
   const detailMap = new Map(details.map((d) => [d.number, d]));
 
   const cols = { waiting_me: [], waiting_author: [], ready_merge: [], inbox: [] };
+  const prStatsByNum = new Map();
   for (const num of numbers) {
     const d = detailMap.get(num);
     if (!d || d.state !== "OPEN") continue;
@@ -608,6 +909,7 @@ async function collect(repo, me, days) {
       whenTs = ts(d.updatedAt);
     }
     if (whenTs) when = new Date(whenTs).toISOString();
+    prStatsByNum.set(d.number, authorItemStats(d, "pr"));
     cols[verdict.state].push(card(d, verdict, { when, whenTs }));
   }
 
@@ -633,6 +935,7 @@ async function collect(repo, me, days) {
   for (const i of [...issAssigned, ...issMentioned, ...issCommented]) issueMap.set(i.number, i);
 
   const issueCols = { waiting_me: [], waiting_reporter: [], inbox: [], closed_recent: [] };
+  const issueStatsByNum = new Map();
   const issueNumbers = [...issueMap.values()].filter((p) => active(p.updatedAt)).map((p) => p.number);
   const issueDetails = issueNumbers.length ? await ghIssueDetails(owner, name, issueNumbers) : [];
   const issueDetailMap = new Map(issueDetails.map((d) => [d.number, d]));
@@ -643,6 +946,7 @@ async function collect(repo, me, days) {
     const verdict = classifyIssue(d, me, assignedSet, mentionedSet);
     if (typeof verdict === "string") continue;
     const when = verdict.whenTs ? new Date(verdict.whenTs).toISOString() : "";
+    issueStatsByNum.set(d.number, authorItemStats(d, "issue"));
     issueCols[verdict.state].push(card(d, { state: verdict.state, reason: verdict.reason }, { when, whenTs: verdict.whenTs || 0 }));
   }
   // Issue inbox: newest open issues I haven't been assigned, mentioned on, or
@@ -667,6 +971,29 @@ async function collect(repo, me, days) {
   issueCols.waiting_me.sort((a, b) => b.whenTs - a.whenTs);
   issueCols.waiting_reporter.sort((a, b) => b.whenTs - a.whenTs);
   issueCols.inbox.sort((a, b) => b.whenTs - a.whenTs);
+
+  // Enrich involved PR/issue cards only (never Inbox, Merged, or Recently closed)
+  // with deduplicated, cached GitHub author activity + per-item reply speed.
+  const involvedPrCards = [...cols.waiting_me, ...cols.waiting_author, ...cols.ready_merge];
+  const involvedIssueCards = [...issueCols.waiting_me, ...issueCols.waiting_reporter];
+  const authorLogins = [];
+  for (const c of [...involvedPrCards, ...involvedIssueCards]) {
+    if (c.author && c.author !== me && !isBot(c.author)) authorLogins.push(c.author);
+  }
+  if (authorLogins.length) {
+    const activityMap = await ghAuthorActivities(authorLogins);
+    const enrichedNow = Date.now();
+    for (const c of involvedPrCards) {
+      if (!c.author || c.author === me || isBot(c.author)) continue;
+      const act = buildAuthorActivity(activityMap.get(c.author.toLowerCase()) || null, prStatsByNum.get(c.number) || null, enrichedNow);
+      if (act) c.authorActivity = act;
+    }
+    for (const c of involvedIssueCards) {
+      if (!c.author || c.author === me || isBot(c.author)) continue;
+      const act = buildAuthorActivity(activityMap.get(c.author.toLowerCase()) || null, issueStatsByNum.get(c.number) || null, enrichedNow);
+      if (act) c.authorActivity = act;
+    }
+  }
 
   return {
     ok: true,

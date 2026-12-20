@@ -148,6 +148,41 @@ and the full review + comment timeline. Then:
 draft 标记、最后提交时间及完整 review/评论时间线，据此计算"双方最后动作"、
 "批准后有无新提交"、"其他 maintainer 是否提过修改意见"等，得出最终分类。
 
+## Author responsiveness / 作者活跃度提示
+
+Cards in **involved** columns (PR: **Waiting on me**, **Waiting on author**,
+**Ready to merge**; Issue: **Waiting on me**, **Waiting on reporter** — never
+Inbox, Merged, Recently closed, or `mine`) tint the `@author` handle so
+reviewers can gauge roughly how soon a comment is likely to get a reply:
+
+- **Green `@author`** — recently active on GitHub (likely fast reply, ~hours–1d)
+- **Amber `@author`** — active within the last week or two (likely a few days)
+- **Muted gray `@author`** — low recent public GitHub activity (may reply
+  slowly, or work mostly in private repos)
+- **Orange `@author` + `busy`** — the author's GitHub status marks limited
+  availability (OOO / busy)
+
+Hover `@author` for the underlying facts: 30-day GitHub contribution cadence,
+GitHub status message/expiry, and — when prior review rounds exist on this
+PR/issue — the author's median observed turnaround time on the thread. Author
+profiles are deduplicated across columns/repos, fetched in small GraphQL
+batches, cached for 45 minutes, and degrade silently on failure.
+
+**已参与列**的卡片（PR 的 **Waiting on me / Waiting on author / Ready to
+merge**，以及 Issue 的 **Waiting on me / Waiting on reporter**；不包含
+Inbox、Merged、Recently closed 和 `mine`）会按作者近期活跃度给 `@author`
+着色，帮助 reviewer 大致判断留 comment 后多久可能收到回复：
+
+- **绿色 `@author`** — 近期高频活跃（大概率几小时～1 天内回复）
+- **黄色 `@author`** — 近 1–2 周有活动（通常几天内）
+- **暗灰色 `@author`** — 近期公开活动较少（可能回复较慢，或主要在私有库工作）
+- **橙色 `@author` + `busy`** — 作者在 GitHub 设置了忙碌/休假（limited availability）状态
+
+鼠标悬停在 `@author` 上可查看具体依据：近 30 天 GitHub 活跃天数与贡献数、
+GitHub 状态文案/截止时间，以及本 PR/issue 上已观测到的作者历史平均回复耗时。
+作者信息按登录名去重批量经 GraphQL 查询并缓存 45 分钟，查询失败时静默降级、
+不影响看板刷新。
+
 ## Inbox filters / Inbox 过滤
 
 The Inbox column carries three triage controls at the right end of its **header

@@ -318,3 +318,227 @@ test("issue inbox triages newest untouched issues and excludes involved, self-au
   // #2 (mine) and #4 (dormant) appear in neither column.
   assert.doesNotMatch(JSON.stringify(plain(result.issueColumns)), /"number":(2|4)[,}]/);
 });
+
+test("ghAuthorActivities deduplicates logins, skips bots, caches hits/NOT_FOUND, and degrades silently on failure", async () => {
+  const ctx = host();
+  const today = new Date().toISOString().slice(0, 10);
+  const calls = [];
+  ctx.stub = async (args) => {
+    calls.push(args);
+    const logins = args.filter((a) => /^u\d+=/.test(a)).map((a) => a.split("=")[1]);
+    if (logins.includes("fail-user")) return { ok: false, stderr: "gh: HTTP 502", stdout: "<html>502</html>" };
+    if (logins.includes("Alice")) {
+      return {
+        ok: false,
+        stderr: "gh: Could not resolve",
+        stdout: JSON.stringify({
+          data: {
+            u0: {
+              login: "Alice",
+              status: { emoji: ":palm_tree:", message: "OOO", indicatesLimitedAvailability: true, expiresAt: "2099-01-01T00:00:00Z" },
+              contributionsCollection: {
+                restrictedContributionsCount: 3,
+                latestRestrictedContributionDate: today,
+                contributionCalendar: {
+                  totalContributions: 42,
+                  weeks: [{ contributionDays: [{ date: today, contributionCount: 5 }] }],
+                },
+              },
+            },
+            u1: null,
+          },
+          errors: [{ type: "NOT_FOUND", path: ["u1"], message: "Could not resolve" }],
+        }),
+      };
+    }
+    return {
+      ok: true,
+      stdout: JSON.stringify({
+        data: {
+          u0: {
+            login: logins[0],
+            status: null,
+            contributionsCollection: {
+              restrictedContributionsCount: 0,
+              latestRestrictedContributionDate: null,
+              contributionCalendar: { totalContributions: 10, weeks: [{ contributionDays: [{ date: today, contributionCount: 2 }] }] },
+            },
+          },
+        },
+      }),
+    };
+  };
+  vm.runInContext("gh = stub", ctx);
+
+  const first = await vm.runInContext('ghAuthorActivities(["Alice", "alice", "dependabot[bot]", "ghost-user"])', ctx);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(plain(calls[0].filter((a) => /^u\d+=/.test(a))), ["u0=Alice", "u1=ghost-user"]);
+  assert.equal(first.get("alice").total30, 42);
+  assert.equal(first.get("alice").hasPrivate, true);
+  assert.equal(first.get("alice").status.busy, true);
+  assert.equal(first.get("ghost-user"), null);
+  assert.equal(first.has("dependabot[bot]"), false);
+
+  // Cache hit: neither Alice nor NOT_FOUND ghost-user triggers another GraphQL call.
+  const cached = await vm.runInContext('ghAuthorActivities(["ALICE", "ghost-user"])', ctx);
+  assert.equal(calls.length, 1);
+  assert.equal(cached.get("alice").total30, 42);
+  assert.equal(cached.get("ghost-user"), null);
+
+  // Transport 502 degrades silently without poisoning the cache.
+  const failed = await vm.runInContext('ghAuthorActivities(["fail-user"])', ctx);
+  assert.equal(calls.length, 2);
+  assert.equal(failed.get("fail-user"), undefined);
+  assert.equal(vm.runInContext('authorCache.has("fail-user")', ctx), false);
+
+  // Concurrent single-flight deduplication for the same author across repo cycles.
+  const [r1, r2] = await vm.runInContext('Promise.all([ghAuthorActivities(["carol"]), ghAuthorActivities(["Carol"])])', ctx);
+  assert.equal(calls.length, 3);
+  assert.equal(r1.get("carol").total30, 10);
+  assert.equal(r2.get("carol").total30, 10);
+});
+
+test("authorItemStats computes median PR and issue reply time without billing pending-review draft time", () => {
+  const ctx = host();
+  const h = 3600 * 1000;
+  const base = Date.parse("2026-12-01T10:00:00Z");
+  const iso = (ms) => new Date(ms).toISOString();
+  ctx.pr = {
+    author: { login: "dev" },
+    createdAt: iso(base - 24 * h),
+    // Round 2: author pushes commit 6h after reviewer's first unanswered comment.
+    commits: { nodes: [{ commit: { committedDate: iso(base + 30 * h) } }] },
+    reviews: {
+      nodes: [
+        {
+          // Reviewer drafted inline comment 1h before submitting at base+1h;
+          // author replied at base+3h -> true turnaround is 2h, not 3h.
+          author: { login: "rev" }, state: "CHANGES_REQUESTED", submittedAt: iso(base + 1 * h),
+          comments: {
+            nodes: [
+              { author: { login: "rev" }, createdAt: iso(base), body: "please handle null here" },
+              { author: { login: "dev" }, createdAt: iso(base + 3 * h), body: "good catch, added null guard" },
+            ],
+          },
+        },
+        // Plain approval asks nothing of the author and must not start a wait timer.
+        { author: { login: "rev2" }, state: "APPROVED", submittedAt: iso(base + 5 * h), comments: { nodes: [] } },
+      ],
+    },
+    comments: {
+      nodes: [
+        { author: { login: "rev" }, createdAt: iso(base + 4 * h), body: "👍" }, // trivial: ignored
+        { author: { login: "rev" }, createdAt: iso(base + 24 * h), body: "also add a regression test" },
+        { author: { login: "rev" }, createdAt: iso(base + 26 * h), body: "second detail before author moves" },
+      ],
+    },
+  };
+  const prStats = plain(vm.runInContext(`authorItemStats(pr, "pr", ${base + 40 * h})`, ctx));
+  assert.equal(prStats.replyRounds, 2);
+  assert.equal(prStats.replyMs, 4 * h); // median([2h, 6h]) = 4h
+  assert.equal(prStats.authorLastTs, base + 30 * h);
+
+  ctx.issue = {
+    author: { login: "reporter" },
+    createdAt: iso(base),
+    comments: {
+      nodes: [
+        { author: { login: "me" }, createdAt: iso(base + 1 * h), body: "Can you share logs?" },
+        { author: { login: "reporter" }, createdAt: iso(base + 1.5 * h), body: "Attached the full trace." },
+      ],
+    },
+  };
+  const issStats = plain(vm.runInContext(`authorItemStats(issue, "issue", ${base + 2 * h})`, ctx));
+  assert.equal(issStats.replyRounds, 1);
+  assert.equal(issStats.replyMs, 0.5 * h);
+});
+
+test("buildAuthorActivity classifies busy, fast, moderate, and slow tiers accurately", () => {
+  const ctx = host();
+  const now = Date.parse("2026-12-12T12:00:00Z");
+  const day = (n) => new Date(now - n * 86400 * 1000).toISOString().slice(0, 10);
+  const run = (profile, itemStats) => {
+    ctx.p = profile; ctx.s = itemStats || null;
+    return plain(vm.runInContext(`buildAuthorActivity(p, s, ${now})`, ctx));
+  };
+
+  // Missing profile degrades cleanly to null.
+  assert.equal(run(null, { authorLastTs: now }), null);
+
+  // Active busy status wins over daily cadence; expired status does not.
+  const busy = run({ lastActiveDate: day(0), activeDays7: 6, activeDays14: 12, activeDays30: 25, total30: 90, hasPrivate: false, status: { busy: true, message: "OOO", emoji: "", expiresAt: "2026-12-20T00:00:00Z" } });
+  assert.equal(busy.tier, "busy");
+  const expiredBusy = run({ lastActiveDate: day(0), activeDays7: 6, activeDays14: 12, activeDays30: 25, total30: 90, hasPrivate: false, status: { busy: true, message: "old OOO", emoji: "", expiresAt: "2026-12-01T00:00:00Z" } });
+  assert.equal(expiredBusy.tier, "fast");
+  assert.equal(expiredBusy.status, null);
+
+  // Regular weekday developer checked on Monday morning (3d since Friday) stays fast.
+  const mondayDev = run({ lastActiveDate: day(3), activeDays7: 4, activeDays14: 10, activeDays30: 20, total30: 60, hasPrivate: false, status: null });
+  assert.equal(mondayDev.tier, "fast");
+
+  // Private-only contributor who touched THIS PR 3h ago is recognized as fast.
+  const freshPrivate = run({ lastActiveDate: "", activeDays7: 0, activeDays14: 0, activeDays30: 0, total30: 0, hasPrivate: false, status: null }, { authorLastTs: now - 3 * 3600 * 1000, replyMs: null, replyRounds: 0 });
+  assert.equal(freshPrivate.tier, "fast");
+
+  // Occasional contributor active 5d ago lands in moderate.
+  const occasional = run({ lastActiveDate: day(5), activeDays7: 1, activeDays14: 2, activeDays30: 5, total30: 12, hasPrivate: false, status: null });
+  assert.equal(occasional.tier, "moderate");
+
+  // Inactive 20d ago (or private-only untouched 15d) lands in slow.
+  const stale = run({ lastActiveDate: day(20), activeDays7: 0, activeDays14: 0, activeDays30: 1, total30: 2, hasPrivate: false, status: null }, { authorLastTs: now - 20 * 86400 * 1000, replyMs: null, replyRounds: 0 });
+  assert.equal(stale.tier, "slow");
+});
+
+test("collect enriches involved PR and issue columns only and never queries inbox, merged, or closed authors", async () => {
+  const ctx = host();
+  const nowMs = Date.now();
+  const now = new Date(nowMs).toISOString();
+  const earlier = new Date(nowMs - 2 * 3600 * 1000).toISOString();
+  const queried = [];
+  ctx.search = async (_repo, qualifiers) => {
+    if (!qualifiers.length) return [{ number: 50, title: "inbox PR", author: { login: "inbox-author" }, createdAt: now, updatedAt: now }];
+    if (qualifiers[0] === "review-requested:me") return [{ number: 10, updatedAt: now }];
+    if (qualifiers[0] === "reviewed-by:me") return [
+      { number: 11, updatedAt: now },
+      { number: 12, state: "merged", author: { login: "merged-author" }, closedAt: now, updatedAt: now },
+    ];
+    return [];
+  };
+  ctx.issueSearch = async (_repo, qualifiers) => {
+    if (!qualifiers.length) return [{ number: 60, title: "inbox issue", author: { login: "inbox-iss-author" }, createdAt: now, updatedAt: now }];
+    if (qualifiers[0] === "assignee:me") return [{ number: 20, updatedAt: now }];
+    if (qualifiers[0] === "involves:me") return [{ number: 21, state: "CLOSED", author: { login: "closed-author" }, closedAt: now, updatedAt: now }];
+    return [];
+  };
+  ctx.details = async () => Object.assign([
+    { number: 10, state: "OPEN", title: "needs me", author: { login: "alice" }, createdAt: earlier, updatedAt: now, reviews: { nodes: [] }, comments: { nodes: [] }, commits: { nodes: [] } },
+    {
+      number: 11, state: "OPEN", title: "waiting author", author: { login: "bob" }, createdAt: earlier, updatedAt: now,
+      reviews: { nodes: [{ author: { login: "me" }, state: "CHANGES_REQUESTED", submittedAt: now, comments: { nodes: [] } }] },
+      comments: { nodes: [] }, commits: { nodes: [] },
+    },
+  ], { failedNumbers: [], warnings: [] });
+  ctx.issueDetails = async () => Object.assign([
+    { number: 20, state: "OPEN", title: "bug", author: { login: "carol" }, createdAt: earlier, updatedAt: now, comments: { nodes: [] } },
+  ], { failedNumbers: [], warnings: [] });
+  ctx.authorFetch = async (logins) => {
+    queried.push(...logins);
+    const today = new Date(nowMs).toISOString().slice(0, 10);
+    const m = new Map();
+    for (const u of logins) {
+      m.set(u.toLowerCase(), { lastActiveDate: today, activeDays7: 5, activeDays14: 10, activeDays30: 20, total30: 50, hasPrivate: false, status: null });
+    }
+    return m;
+  };
+  vm.runInContext("ghSearch = search; ghSearchIssues = issueSearch; ghDetails = details; ghIssueDetails = issueDetails; ghAuthorActivities = authorFetch", ctx);
+
+  const res = await vm.runInContext('collect("o/r", "me", 30)', ctx);
+  assert.deepEqual([...new Set(queried)].sort(), ["alice", "bob", "carol"]);
+  assert.equal(res.columns.waiting_me[0].authorActivity.tier, "fast");
+  assert.equal(res.columns.waiting_author[0].authorActivity.tier, "fast");
+  assert.equal(res.columns.inbox[0].authorActivity, undefined);
+  assert.equal(res.columns.merged[0].authorActivity, undefined);
+  assert.equal(res.issueColumns.waiting_me[0].authorActivity.tier, "fast");
+  assert.equal(res.issueColumns.inbox[0].authorActivity, undefined);
+  assert.equal(res.issueColumns.closed_recent[0].authorActivity, undefined);
+});
