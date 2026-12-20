@@ -118,6 +118,15 @@
 #pr-board-overlay .pbo-f-input::placeholder{color:rgba(255,255,255,.34)}
 #pr-board-overlay .pbo-f-input:hover{border-color:rgba(255,255,255,.26)}
 #pr-board-overlay .pbo-f-input:focus{border-color:rgba(196,181,253,.6);background:rgba(196,181,253,.1)}
+/* Inbox relevance score pill (shown only while "relevance" sort is on):
+   0-100 estimate that I care about this PR, from the host's heuristic
+   author-affinity baseline or the model re-rank. Tooltip carries the why. */
+#pr-board-overlay .pbo-rel{display:inline-flex;align-items:center;gap:3px;padding:0 5px;border-radius:6px;font-size:10.5px;font-weight:700;font-variant-numeric:tabular-nums;cursor:help}
+#pr-board-overlay .pbo-rel i{width:5px;height:5px;border-radius:50%;background:currentColor}
+#pr-board-overlay .pbo-rel-hi{background:rgba(110,231,183,.16);color:#6ee7b7}
+#pr-board-overlay .pbo-rel-mid{background:rgba(252,211,77,.16);color:#fcd34d}
+#pr-board-overlay .pbo-rel-lo{background:rgba(139,148,158,.2);color:#8b949e}
+#pr-board-overlay .pbo-rel-llm{box-shadow:inset 0 0 0 1px rgba(196,181,253,.35)}
 #pr-board-overlay .pbo-col-list{display:flex;flex-direction:column;gap:8px;min-width:0}
 #pr-board-overlay .pbo-count .pbo-count-of{opacity:.8}
 #pr-board-overlay .pbo-card{position:relative;padding:8px 10px;border-radius:8px;background:#1c2129;color:#d7dde5;font-size:12px;line-height:1.45;cursor:pointer;border:1px solid transparent;min-width:0}
@@ -194,7 +203,7 @@
   var CTX = null;
 
   var CFG_KEY = "prboard.cfg", LAST_KEY = "prboard.last", BIND_KEY = "prboard.sessions";
-  var DEFAULTS = { repos: [], user: "", workspaces: {}, autoprompt: true, inactiveDays: 30, interval: 5, sort: { waiting_me: "new", waiting_author: "new" }, inbox: { drafts: true, author: "", keyword: "" }, issueInbox: { author: "", keyword: "" }, stars: {} };
+  var DEFAULTS = { repos: [], user: "", workspaces: {}, autoprompt: true, inactiveDays: 30, relevanceModel: "", relevanceInterests: "", interval: 5, sort: { waiting_me: "new", waiting_author: "new" }, inbox: { drafts: true, author: "", keyword: "", relevance: false }, issueInbox: { author: "", keyword: "" }, stars: {} };
   var COLS = [
     { key: "waiting_me", name: "Waiting on me", color: "#60a5fa" },
     { key: "waiting_author", name: "Waiting on author", color: "#fbbf24" },
@@ -276,6 +285,10 @@
     delete c.workspace;
     if (typeof c.autoprompt !== "boolean") c.autoprompt = true;
     if (typeof c.inactiveDays !== "number" || !isFinite(c.inactiveDays) || c.inactiveDays < 0 || c.inactiveDays > 365) c.inactiveDays = 30;
+    // Inbox relevance ranking route ("provider/model", "" = account default,
+    // "off" = heuristic only) and the free-text topics fed to the model.
+    c.relevanceModel = typeof c.relevanceModel === "string" ? c.relevanceModel.slice(0, 120) : "";
+    c.relevanceInterests = typeof c.relevanceInterests === "string" ? c.relevanceInterests.slice(0, 500) : "";
     // Inbox triage filters are a per-browser view preference (like `sort`):
     // they never ride the host-synced config, and every field is re-validated
     // so a hand-edited localStorage entry cannot break rendering.
@@ -283,7 +296,8 @@
     c.inbox = {
       drafts: ib.drafts !== false, // default: keep today's behaviour (drafts shown)
       author: typeof ib.author === "string" ? ib.author.slice(0, 80) : "",
-      keyword: typeof ib.keyword === "string" ? ib.keyword.slice(0, 120) : ""
+      keyword: typeof ib.keyword === "string" ? ib.keyword.slice(0, 120) : "",
+      relevance: ib.relevance === true // "sort by relevance" switch, off by default
     };
     // The issue Inbox has its own filters (no draft switch — issues are never
     // drafts) and is validated the same per-browser way.
@@ -313,7 +327,7 @@
   // every device hitting this web UI shares them. The poll interval stays
   // per-browser. saveCfg pushes; pullCfg adopts host changes unless this
   // browser edited something in the last two minutes (anti ping-pong).
-  var SYNC_KEYS = ["repos", "user", "workspaces", "autoprompt", "inactiveDays"];
+  var SYNC_KEYS = ["repos", "user", "workspaces", "autoprompt", "inactiveDays", "relevanceModel", "relevanceInterests"];
   var cfgDirtyAt = 0;
   var adopting = false;
   var wsMigrated = false; // set by loadCfg when the scalar default was just seeded into the map
@@ -1434,6 +1448,7 @@
     var meta = '<div class="pbo-meta">' +
       (boardMode === "mine" && c.repo ? "<span>" + esc(shortName(c.repo)) + "</span>" : "") +
       authorHtml(c, colKey) +
+      (colKey === "inbox" ? relevanceHtml(c) : "") +
       (c.when ? "<span>" + esc(timeAgo(c.when)) + "</span>" : "");
     if (colKey !== "merged" && colKey !== "closed_recent" && c.reason && reasons[c.reason]) meta += '<span class="pbo-reason">' + esc(reasons[c.reason]) + '</span>';
     if (c.kind !== "issue") {
@@ -1520,6 +1535,38 @@
     return shown === total ? String(total) : shown + '<span class="pbo-count-of">/' + total + "</span>";
   }
 
+  // Inbox order: newest-first unless the "relevance" switch is on (PR board
+  // only — issue cards carry no score). Score desc, then newest first; cards
+  // with no signal (no `relevance`) sort as 0 and stay newest-first among
+  // themselves, so an unscored Inbox is simply today's order.
+  function relevanceOn() {
+    return boardMode !== "issue" && !!(cfg.inbox && cfg.inbox.relevance);
+  }
+  function relevanceScore(c) {
+    return c && c.relevance && isFinite(c.relevance.score) ? c.relevance.score : 0;
+  }
+  function inboxOrdered(list) {
+    if (!relevanceOn()) return list;
+    return list.slice().sort(function (a, b) {
+      var d = relevanceScore(b) - relevanceScore(a);
+      return d !== 0 ? d : (b.whenTs || 0) - (a.whenTs || 0);
+    });
+  }
+  function relevanceHtml(c) {
+    var r = c.relevance;
+    if (!r || !relevanceOn()) return "";
+    var pct = Math.round(relevanceScore(c) * 100);
+    var tier = pct >= 75 ? "hi" : (pct >= 45 ? "mid" : "lo");
+    var why = r.why ? r.why : "no specific signal";
+    var lines = ["Relevance " + pct + "/100 — " + why];
+    if (r.source === "llm") {
+      lines.push("Ranked by " + (r.model || "model") + (r.base != null ? " · author-affinity baseline " + Math.round(r.base * 100) : ""));
+    } else {
+      lines.push("Author-affinity heuristic (model ranking pending or unavailable)");
+    }
+    return '<span class="pbo-rel pbo-rel-' + tier + (r.source === "llm" ? " pbo-rel-llm" : "") + '" title="' + esc(lines.join("\n")) + '"><i></i>' + pct + "</span>";
+  }
+
   // ---------- card stars ----------
   // A focus helper: click a card's ★ to light it (gold) while the PR still
   // matters to you; click again to darken it. Stored per-browser in
@@ -1562,8 +1609,11 @@
     var drafts = issue
       ? ""
       : '<label class="pbo-f-check" title="Include draft pull requests"><input type="checkbox" data-inbox-drafts' + (f.drafts !== false ? " checked" : "") + ">draft</label>";
+    var relevance = issue
+      ? ""
+      : '<label class="pbo-f-check" title="Sort the Inbox by how likely you are to care: author affinity from your recent reviews, refined by a model ranking of titles and your topics. Unscored PRs keep newest-first order below the scored ones."><input type="checkbox" data-inbox-relevance' + (f.relevance ? " checked" : "") + ">relevance</label>";
     var noun = issue ? "issues" : "PRs";
-    return '<div class="pbo-col-filter">' + drafts +
+    return '<div class="pbo-col-filter">' + drafts + relevance +
       '<input class="pbo-f-input" type="text" data-inbox-author placeholder="@author" value="' + esc(f.author) + '" autocomplete="off" spellcheck="false" title="Only ' + noun + ' by this author (login substring, @ optional)">' +
       '<input class="pbo-f-input" type="text" data-inbox-keyword placeholder="keyword" value="' + esc(f.keyword) + '" autocomplete="off" spellcheck="false" title="Only ' + noun + ' whose title contains this text (or whose number contains it)">' +
       "</div>";
@@ -1575,7 +1625,7 @@
     var colEl = document.querySelector('#pbo-body .pbo-col[data-col="inbox"]');
     if (!colEl) return;
     var raw = boardMode === "issue" ? issueInboxRaw : inboxRaw;
-    var shown = inboxVisible(raw);
+    var shown = inboxOrdered(inboxVisible(raw));
     var countEl = colEl.querySelector(".pbo-col-head .pbo-count");
     if (countEl) countEl.innerHTML = countHtml(shown.length, raw.length);
     var listEl = colEl.querySelector(".pbo-col-list");
@@ -1683,7 +1733,7 @@
       }
       var isInbox = !mineMode && col.key === "inbox";
       if (isInbox) { if (issueMode) issueInboxRaw = list; else inboxRaw = list; }
-      var shown = isInbox ? inboxVisible(list) : list;
+      var shown = isInbox ? inboxOrdered(inboxVisible(list)) : list;
       var sortBtn = sortable
         ? '<button class="pbo-sort" data-sort="' + col.key + '" title="Toggle sort order">' + (dir === "old" ? "↑ old→new" : "↓ new→old") + "</button>"
         : "";
@@ -1806,6 +1856,28 @@
       cfg.autoprompt = !(ap === "n" || ap === "no" || ap === "0" || ap === "false");
       saveCfg();
     }
+    // Inbox relevance ranking: which model re-ranks the Inbox, and the topics
+    // that tell it what I care about. Both host-synced (the host runs the call).
+    var rm = prompt(
+      "Model for Inbox relevance ranking, as provider/model (e.g. zai-coding-cn/glm-5.3-flash).\n" +
+      "Blank = your default chat model. 'off' = heuristic author-affinity only (no model calls).\n" +
+      "Current: " + (cfg.relevanceModel ? cfg.relevanceModel : "(default)"),
+      cfg.relevanceModel || ""
+    );
+    if (rm !== null) {
+      rm = rm.trim();
+      if (rm && !/^off$/i.test(rm) && !/^[A-Za-z0-9._-]+[/:].+$/.test(rm)) toast("Model must look like provider/model — not saved");
+      else { cfg.relevanceModel = rm.slice(0, 120); saveCfg(); }
+    }
+    var ri = prompt(
+      "Topics you care about (optional, free text — helps rank the Inbox), e.g.\n" +
+      "\"inference, ZeRO offload, review tooling. Not CI or docs.\"",
+      cfg.relevanceInterests || ""
+    );
+    if (ri !== null) {
+      cfg.relevanceInterests = ri.trim().slice(0, 500);
+      saveCfg();
+    }
     restartPolling();
     refresh(true, true);
   }
@@ -1923,6 +1995,7 @@
       if (!t || !t.hasAttribute) return;
       var f = inboxFilters();
       if (t.hasAttribute("data-inbox-drafts")) cfg.inbox.drafts = !!t.checked;
+      else if (t.hasAttribute("data-inbox-relevance")) cfg.inbox.relevance = !!t.checked;
       else if (t.hasAttribute("data-inbox-author")) f.author = t.value;
       else if (t.hasAttribute("data-inbox-keyword")) f.keyword = t.value;
       else return;

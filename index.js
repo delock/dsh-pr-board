@@ -10,6 +10,8 @@
 //   ready_merge    ready: reviewDecision=APPROVED, mergeable, not draft
 //   merged         done: recently merged
 //   inbox          new & unclaimed: open PRs I never touched, one click adds me as reviewer
+//                  (cards carry an optional `relevance` score: heuristic author
+//                  affinity + a cached, non-blocking model re-rank, see lib/relevance.js)
 // Data: host-side execFile gh (search + batched GraphQL). Searches run through
 // a serial paced lane (one every 8.5s ≈ a quarter of GitHub's ~30/min search
 // quota) and refresh cycles roll: a request that lands mid-cycle serves the
@@ -26,6 +28,7 @@ import { execFile } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { readFile, writeFile } from "node:fs/promises";
+import { baselineRelevance, buildRerankPrompt, parseLlmRanking, mergeRerank, rerankHash, RERANK_TTL_MS, RERANK_TIMEOUT_MS, RERANK_MAX_TOKENS } from "./lib/relevance.js";
 
 export const name = "pr-board";
 export const inject = ["webServer"];
@@ -843,9 +846,119 @@ const TTL_MS = 60000;
 // couple of minutes behind.
 const CYCLE_FLOOR_MS = 180000;
 
-async function collect(repo, me, days) {
+// ---------------------------------------------------------------- host: inbox relevance (model re-rank)
+// Optional second layer over the deterministic baseline (lib/relevance.js).
+// The LLM service is read WITHOUT an inject requirement so a profile without
+// it keeps the board running on the baseline alone. One call per (repo,
+// inbox-set): the content hash means an unchanged Inbox never re-bills, and
+// the cycle never waits — the snapshot ships with baseline scores and the
+// model's ranking is folded into the cached snapshot when it lands.
+let hostCtx = null;
+const rerankCache = new Map(); // cacheKey -> { hash, at, ranking, model }
+const rerankInFlight = new Set(); // cacheKey
+
+// "provider/model" (or "provider:model") wins; "off" disables; otherwise the
+// account's default chat model, else the first routable model.
+async function resolveLlmRoute(llm, wanted) {
+  const w = String(wanted || "").trim();
+  if (/^off$/i.test(w)) return null;
+  const m = /^([A-Za-z0-9._-]+)\/(.+)$/.exec(w) || /^([A-Za-z0-9._-]+):(.+)$/.exec(w);
+  if (w && !m) return null;
+  if (m) return { provider: m[1], model: m[2].trim() };
+  try {
+    const mc = hostCtx && hostCtx.get && hostCtx.get("modelController");
+    if (mc && typeof mc.catalog === "function") {
+      const c = await mc.catalog();
+      if (c && c.default && c.default.provider && c.default.model) return { provider: c.default.provider, model: c.default.model };
+    }
+  } catch (e) { /* fall through */ }
+  try {
+    const ps = llm.listProviders();
+    const p = Array.isArray(ps) && ps.length ? ps[0].id : "";
+    if (p) {
+      const ms = await llm.listModels(p);
+      if (Array.isArray(ms) && ms.length && ms[0].id) return { provider: p, model: ms[0].id };
+    }
+  } catch (e) { /* fall through */ }
+  return null;
+}
+
+function msgId() {
+  const c = globalThis.crypto;
+  return c && c.randomUUID ? c.randomUUID() : "pb-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
+}
+
+// One direct ctx.llm.stream() call (single attempt by contract); returns the
+// assembled text or throws.
+async function llmText(llm, route, system, user, signal) {
+  const messages = [{ id: msgId(), role: "user", content: [{ type: "text", text: user }], source: { kind: "dsh-pr-board-relevance" } }];
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), RERANK_TIMEOUT_MS);
+  if (timer.unref) timer.unref();
+  signal && signal.addEventListener("abort", () => ac.abort(), { once: true });
+  try {
+    let text = "";
+    const stream = await llm.stream({ provider: route.provider, model: route.model, messages, system, temperature: 0, maxTokens: RERANK_MAX_TOKENS, purpose: "pr-board-relevance", signal: ac.signal });
+    for await (const chunk of stream) {
+      if (!chunk) continue;
+      if (chunk.type === "text-delta" && typeof chunk.text === "string") text += chunk.text;
+      else if (chunk.type === "finish" && chunk.reason && (chunk.reason.kind === "error" || chunk.reason.kind === "aborted")) {
+        throw new Error("llm " + chunk.reason.kind + ": " + ((chunk.reason.failure && chunk.reason.failure.message) || ""));
+      }
+    }
+    return text;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function runRerank(llm, route, history, inbox, interests, me) {
+  const prompt = buildRerankPrompt(history, inbox, interests, me);
+  const text = await llmText(llm, route, prompt.system, prompt.user);
+  return parseLlmRanking(text, inbox);
+}
+
+// Attach the best available ranking to the inbox cards of a fresh cycle:
+// a cached model ranking when the content hash is unchanged, else the
+// baseline now and the model's answer folded in later.
+function scheduleRerank(cacheKey, me, history, inbox, cfg) {
+  baselineRelevance(inbox, history, me, Date.now());
+  const llm = hostCtx && hostCtx.get && hostCtx.get("llm");
+  if (!llm || !inbox.length || !history.length) return;
+  const wanted = cfg && cfg.relevanceModel;
+  if (/^off$/i.test(String(wanted || "").trim())) return;
+  const interests = (cfg && cfg.relevanceInterests) || "";
+  const cached = rerankCache.get(cacheKey);
+  (async () => {
+    const route = await resolveLlmRoute(llm, wanted);
+    if (!route) return;
+    const hash = rerankHash(history, inbox, interests, route);
+    if (cached && cached.hash === hash && Date.now() - cached.at < RERANK_TTL_MS) {
+      mergeRerank(inbox, cached.ranking, route.model);
+      return;
+    }
+    if (rerankInFlight.has(cacheKey)) return;
+    rerankInFlight.add(cacheKey);
+    try {
+      const ranking = await runRerank(llm, route, history, inbox, interests, me);
+      if (!ranking) return;
+      rerankCache.set(cacheKey, { hash, at: Date.now(), ranking, model: route.model });
+      // The cards are the live objects inside the cached snapshot, so this
+      // mutation is what the next poll serves — no second collect needed.
+      mergeRerank(inbox, ranking, route.model);
+      saveSnapshot();
+    } catch (e) {
+      // Silent degradation: optional ranking must never surface on the board.
+    } finally {
+      rerankInFlight.delete(cacheKey);
+    }
+  })();
+}
+
+async function collect(repo, me, days, relevanceCfg) {
   const [owner, name] = repo.split("/");
   if (!owner || !name) throw new Error("repo must be owner/name");
+  const cfg = relevanceCfg || await readHostCfg().catch(() => null);
 
   const open = ["--state", "open"];
 
@@ -880,6 +993,13 @@ async function collect(repo, me, days) {
   const requestedSet = new Set(requested.map((p) => p.number));
   const involvedMap = new Map();
   for (const p of [...requested, ...reviewed, ...commented]) involvedMap.set(p.number, p);
+  // My review history (open + recently merged) feeds Inbox relevance: the
+  // same pools already fetched, nothing extra.
+  const historyMap = new Map();
+  for (const p of [...reviewed, ...commented, ...recent]) {
+    if (p.author && p.author.login !== me) historyMap.set(p.number, p);
+  }
+  const history = [...historyMap.values()];
 
   // merged: recently merged PRs I reviewed
   const merged = recent
@@ -927,6 +1047,7 @@ async function collect(repo, me, days) {
   cols.waiting_author.sort((a, b) => b.whenTs - a.whenTs);
   cols.ready_merge.sort((a, b) => b.whenTs - a.whenTs);
   cols.inbox.sort((a, b) => b.whenTs - a.whenTs);
+  scheduleRerank(repo + "#" + me, me, history, cols.inbox, cfg);
 
   // ---------------- issues: support-queue view ----------------
   const assignedSet = new Set(issAssigned.map((i) => i.number));
@@ -1318,6 +1439,11 @@ function sanitizeCfg(c) {
   const autoprompt = c.autoprompt !== false;
   const days = Number(c.inactiveDays);
   const inactiveDays = Number.isFinite(days) ? Math.min(365, Math.max(0, Math.round(days))) : 30;
+  // Inbox relevance ranking: optional "provider/model" route for the re-rank
+  // call ("" = account default, "off" = baseline only) and the free-text
+  // topics the user cares about, fed to the model as explicit interest.
+  const relevanceModel = typeof c.relevanceModel === "string" ? c.relevanceModel.trim().slice(0, 120) : "";
+  const relevanceInterests = typeof c.relevanceInterests === "string" ? c.relevanceInterests.trim().slice(0, 500) : "";
   // Per-repo review workspaces (repo -> workspaceId). There is no global
   // default; a legacy scalar `workspace` in the payload is ignored (clients
   // migrate it into the map themselves).
@@ -1329,7 +1455,7 @@ function sanitizeCfg(c) {
       }
     }
   }
-  return { repos, user, workspaces, autoprompt, inactiveDays };
+  return { repos, user, workspaces, autoprompt, inactiveDays, relevanceModel, relevanceInterests };
 }
 
 async function readHostCfg() {
@@ -1424,6 +1550,8 @@ function readBody(req) {
 }
 
 export function apply(ctx) {
+  // Service access for the optional model re-rank (ctx.get, never inject).
+  hostCtx = ctx;
   ctx.effect(() => {
     const routes = [
       {
@@ -1513,6 +1641,34 @@ export function apply(ctx) {
           });
         },
       },
+      {
+        // Rank an arbitrary (history, inbox) pair with the same model call the
+        // board uses. Serves the offline backtest (scripts/backtest-relevance.mjs
+        // --llm), which has no provider credentials of its own.
+        kind: "exact",
+        path: "/api/pr-board/relevance",
+        handler: (req, res) => {
+          if (req.method !== "POST") return json(res, 405, { ok: false, error: "method-not-allowed" });
+          readBody(req).then(async (body) => {
+            const llm = hostCtx && hostCtx.get && hostCtx.get("llm");
+            if (!llm) return json(res, 503, { ok: false, error: "llm service unavailable" });
+            const cfg = (await readHostCfg().catch(() => null)) || {};
+            if (/^off$/i.test(String(cfg.relevanceModel || "").trim())) return json(res, 503, { ok: false, error: "relevance ranking is off" });
+            const history = (Array.isArray(body.history) ? body.history : []).filter((h) => h && Number.isFinite(Number(h.number))).slice(0, 100);
+            const inbox = (Array.isArray(body.inbox) ? body.inbox : []).filter((c) => c && Number.isFinite(Number(c.number))).slice(0, 150);
+            if (!history.length || !inbox.length) return json(res, 400, { ok: false, error: "history and inbox must both be non-empty" });
+            const route = await resolveLlmRoute(llm, cfg.relevanceModel);
+            if (!route) return json(res, 503, { ok: false, error: "no model route available" });
+            try {
+              const ranking = await runRerank(llm, route, history, inbox, typeof body.interests === "string" ? body.interests.slice(0, 500) : "", String(body.user || ""));
+              if (!ranking) return json(res, 502, { ok: false, error: "model returned no usable ranking" });
+              json(res, 200, { ok: true, model: route.provider + "/" + route.model, ranking: [...ranking.entries()].map(([n, r]) => ({ n, s: r.s, w: r.w })) });
+            } catch (e) {
+              json(res, 502, { ok: false, error: String((e && e.message) || e) });
+            }
+          });
+        },
+      },
     ];
     const disposers = routes.map((route) => ctx.webServer.register(route));
     return () => {
@@ -1520,5 +1676,3 @@ export function apply(ctx) {
     };
   }, "pr-board: routes");
 }
-
-

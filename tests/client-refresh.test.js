@@ -34,8 +34,13 @@ function harness(fetchImpl) {
     clearTimeout(id) { timers.delete(id); },
     renderRailBadge() {}, detectTransitions() {}, detectMineTransitions() {}, saveInboxSoon() {}
   });
-  const names = ["api", "timeAgo", "esc", "shortName", "displayName", "repoData", "currentRepo", "keepSnapshot", "mergeSnapshots", "snapshotStatus", "statusMark", "refresh", "renderWidget", "renderBoard", "loadingHtml", "pbNum", "sizeHtml", "formatDuration", "authorHtml", "cardHtml", "starKey", "isStarred", "toggleStar", "pruneMergedStars", "inboxFilters", "inboxVisible", "countHtml", "listHtml", "filterBarHtml"];
+  const names = ["api", "timeAgo", "esc", "shortName", "displayName", "repoData", "currentRepo", "keepSnapshot", "mergeSnapshots", "snapshotStatus", "statusMark", "refresh", "renderWidget", "renderBoard", "loadingHtml", "pbNum", "sizeHtml", "formatDuration", "authorHtml", "cardHtml", "starKey", "isStarred", "toggleStar", "pruneMergedStars", "inboxFilters", "inboxVisible", "countHtml", "listHtml", "filterBarHtml", "relevanceOn", "relevanceScore", "inboxOrdered", "relevanceHtml", "syncedCfg"];
   vm.runInContext(names.map(clientFunction).join("\n"), ctx, { filename: "client-refresh.vm.js" });
+  // SYNC_KEYS is a var, not a function: evaluate the real declaration so the
+  // host-sync test checks the shipped list rather than a copy.
+  const syncKeysDecl = source.match(/^  var SYNC_KEYS = \[.*?\];/m);
+  assert.ok(syncKeysDecl, "Missing SYNC_KEYS declaration");
+  vm.runInContext(syncKeysDecl[0], ctx);
   return { ctx, nodes, timers };
 }
 
@@ -350,3 +355,67 @@ test("author responsiveness indicator tints @author on involved columns only wit
   ctx.boardMode = "mine";
   assert.doesNotMatch(ctx.cardHtml(fastCard, "waiting_me"), /pbo-author/);
 });
+
+// ---------- inbox relevance ordering ----------
+
+test("inboxOrdered keeps newest-first while relevance is off and ranks by score (then recency) when on", () => {
+  const { ctx } = harness();
+  const cards = [
+    { number: 1, title: "unscored newer", whenTs: 300 },
+    { number: 2, title: "scored mid", whenTs: 100, relevance: { score: 0.6, why: "a", source: "llm" } },
+    { number: 3, title: "unscored older", whenTs: 200 },
+    { number: 4, title: "scored top", whenTs: 50, relevance: { score: 0.91, why: "b", source: "llm" } },
+    { number: 5, title: "scored mid older", whenTs: 10, relevance: { score: 0.6, why: "c", source: "baseline" } },
+  ];
+  assert.deepEqual(plain(ctx.inboxOrdered(cards).map((c) => c.number)), [1, 2, 3, 4, 5], "off: host order untouched");
+  ctx.cfg.inbox.relevance = true;
+  assert.deepEqual(plain(ctx.inboxOrdered(cards).map((c) => c.number)), [4, 2, 5, 1, 3], "on: score desc, ties and zeros newest-first");
+  ctx.boardMode = "issue";
+  assert.deepEqual(plain(ctx.inboxOrdered(cards).map((c) => c.number)), [1, 2, 3, 4, 5], "issue board never reorders");
+  ctx.boardMode = "pr";
+  assert.equal(ctx.relevanceScore({ relevance: { score: "x" } }), 0, "garbage scores read as zero");
+  assert.equal(cards.map((c) => c.number).join(","), "1,2,3,4,5", "input list is not mutated");
+});
+
+test("PR inbox header carries a relevance switch (off by default, sticky when on); the issue header does not", () => {
+  const { ctx } = harness();
+  const prBar = ctx.filterBarHtml();
+  assert.match(prBar, /data-inbox-relevance/);
+  assert.doesNotMatch(prBar, /data-inbox-relevance checked/);
+  assert.match(prBar, /data-inbox-drafts checked/);
+  ctx.cfg.inbox.relevance = true;
+  assert.match(ctx.filterBarHtml(), /data-inbox-relevance checked/);
+  ctx.boardMode = "issue";
+  assert.doesNotMatch(ctx.filterBarHtml(), /data-inbox-relevance/);
+});
+
+test("score pills appear on inbox cards only while relevance sort is on and explain their source", () => {
+  const { ctx } = harness();
+  const card = { repo, kind: "pr", number: 7, title: "x", author: "bob", url: "https://example.com/7", whenTs: 1,
+    relevance: { score: 0.82, why: "same <topic> as #12", source: "llm", base: 0.4, model: "glm" } };
+  assert.doesNotMatch(ctx.cardHtml(card, "inbox"), /pbo-rel/);
+  assert.doesNotMatch(ctx.cardHtml(Object.assign({}, card, { relevance: undefined }), "inbox"), /pbo-rel/);
+  ctx.cfg.inbox.relevance = true;
+  const html = ctx.cardHtml(card, "inbox");
+  assert.match(html, /pbo-rel pbo-rel-hi pbo-rel-llm/);
+  assert.match(html, /Relevance 82\/100 — same &lt;topic&gt; as #12/);
+  assert.match(html, /Ranked by glm · author-affinity baseline 40/);
+  assert.doesNotMatch(ctx.cardHtml(card, "waiting_me"), /pbo-rel/, "pills are inbox-only");
+  const base = ctx.cardHtml(Object.assign({}, card, { relevance: { score: 0.5, why: "", source: "baseline" } }), "inbox");
+  assert.match(base, /pbo-rel-mid/);
+  assert.match(base, /no specific signal/);
+  assert.match(base, /Author-affinity heuristic/);
+  assert.match(ctx.cardHtml(Object.assign({}, card, { relevance: { score: 0.1, why: "", source: "llm" } }), "inbox"), /pbo-rel-lo/);
+});
+
+test("relevance model route and topics ride the host-synced config", () => {
+  const { ctx } = harness();
+  ctx.cfg.relevanceModel = "prov/model";
+  ctx.cfg.relevanceInterests = "zero offload";
+  const synced = ctx.syncedCfg();
+  assert.equal(synced.relevanceModel, "prov/model");
+  assert.equal(synced.relevanceInterests, "zero offload");
+  assert.equal("inbox" in synced, false, "the sort switch itself stays per-browser");
+});
+
+function plain(v) { return JSON.parse(JSON.stringify(v)); }

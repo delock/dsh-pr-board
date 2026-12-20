@@ -7,12 +7,17 @@ const source = (await readFile(new URL("../index.js", import.meta.url), "utf8"))
   .replace(/^import .*;\n/gm, "")
   .replace(/^export /gm, "")
   .replace(/^loadSnapshot\(\);$/m, "");
+// Pure scoring helpers live in lib/relevance.js; index.js imports them, so the
+// vm context needs the same functions in scope.
+const relevanceSource = (await readFile(new URL("../lib/relevance.js", import.meta.url), "utf8"))
+  .replace(/^export /gm, "");
 function host() {
   const ctx = vm.createContext({
     console, URL, Buffer, homedir: () => "/test", join: (...v) => v.join("/"),
     setTimeout: () => ({ unref() {} }), clearTimeout() {},
     readFile: async () => { throw new Error("no snapshot"); }, writeFile: async () => {},
   });
+  vm.runInContext(relevanceSource, ctx);
   vm.runInContext(source, ctx);
   return ctx;
 }
@@ -541,4 +546,189 @@ test("collect enriches involved PR and issue columns only and never queries inbo
   assert.equal(res.issueColumns.waiting_me[0].authorActivity.tier, "fast");
   assert.equal(res.issueColumns.inbox[0].authorActivity, undefined);
   assert.equal(res.issueColumns.closed_recent[0].authorActivity, undefined);
+});
+
+// ---------- inbox relevance ----------
+
+// Shared collect fixture: one open PR per involved pool + a review history
+// (open + merged) + an inbox with known/unknown authors.
+function relevanceFixture(ctx, nowMs) {
+  const now = new Date(nowMs).toISOString();
+  const daysAgo = (d) => new Date(nowMs - d * 86400000).toISOString();
+  ctx.search = async (_repo, qualifiers) => {
+    if (!qualifiers.length) return [
+      { number: 100, title: "Inbox from known author", author: { login: "alice" }, createdAt: now, updatedAt: now },
+      { number: 101, title: "Inbox from stranger", author: { login: "stranger" }, createdAt: daysAgo(1), updatedAt: daysAgo(1) },
+      { number: 102, title: "Inbox by bot", author: { login: "ci[bot]" }, createdAt: daysAgo(2), updatedAt: daysAgo(2) },
+    ];
+    if (qualifiers[0] === "review-requested:me") return [];
+    // reviewed-by:me is requested twice: open (qualifiers end with --state open) and recent
+    if (qualifiers[0] === "reviewed-by:me") return [
+      { number: 10, title: "Reviewed open by alice", author: { login: "alice" }, createdAt: daysAgo(20), updatedAt: daysAgo(1), state: "open" },
+      { number: 11, title: "Merged by alice", author: { login: "alice" }, createdAt: daysAgo(40), updatedAt: daysAgo(10), state: "merged", closedAt: daysAgo(10) },
+      { number: 12, title: "Merged by bob", author: { login: "bob" }, createdAt: daysAgo(60), updatedAt: daysAgo(50), state: "merged", closedAt: daysAgo(50) },
+    ];
+    if (qualifiers[0] === "commenter:me") return [];
+    return [];
+  };
+  ctx.issueSearch = async () => [];
+  ctx.details = async () => Object.assign([], { failedNumbers: [], warnings: [] });
+  ctx.issueDetails = async () => Object.assign([], { failedNumbers: [], warnings: [] });
+  ctx.authorFetch = async () => new Map();
+  vm.runInContext("ghSearch = search; ghSearchIssues = issueSearch; ghDetails = details; ghIssueDetails = issueDetails; ghAuthorActivities = authorFetch", ctx);
+}
+
+test("baseline relevance ranks known authors by decayed review count and leaves unsignalled inbox cards alone", async () => {
+  const ctx = host();
+  relevanceFixture(ctx, Date.now());
+  const res = await vm.runInContext('collect("o/r", "me", 30, { relevanceModel: "off" })', ctx);
+  const byNum = Object.fromEntries(res.columns.inbox.map((c) => [c.number, c]));
+  assert.equal(byNum[100].relevance.source, "baseline");
+  assert.match(byNum[100].relevance.why, /@alice: you reviewed 2 of their PRs/);
+  assert.ok(byNum[100].relevance.score > 0.5 && byNum[100].relevance.score < 1);
+  assert.equal(byNum[101].relevance, undefined);
+  assert.equal(byNum[102].relevance, undefined);
+  // Host order is untouched (newest first); sorting is the client's choice.
+  assert.deepEqual(plain(res.columns.inbox.map((c) => c.number)), [100, 101, 102]);
+});
+
+test("author affinity saturates and decays with time", () => {
+  const ctx = host();
+  const nowMs = Date.now();
+  const iso = (d) => new Date(nowMs - d * 86400000).toISOString();
+  const one = vm.runInContext("authorAffinityMap", ctx)([{ number: 1, author: { login: "Alice" }, updatedAt: iso(0) }], "me", nowMs);
+  const three = vm.runInContext("authorAffinityMap", ctx)([1, 2, 3].map((n) => ({ number: n, author: { login: "alice" }, updatedAt: iso(0) })), "me", nowMs);
+  const old = vm.runInContext("authorAffinityMap", ctx)([1, 2, 3].map((n) => ({ number: n, author: "alice", updatedAt: iso(120) })), "me", nowMs);
+  const score = vm.runInContext("affinityScore", ctx);
+  assert.ok(Math.abs(score(one.get("alice")) - (1 - Math.exp(-0.5))) < 1e-9);
+  assert.ok(score(three.get("alice")) > score(one.get("alice")));
+  assert.ok(score(old.get("alice")) < score(one.get("alice")), "120-day-old reviews weigh less than one fresh one");
+  assert.ok(score(three.get("alice")) < 0.8);
+});
+
+test("parseLlmRanking tolerates fences and prose, clamps scores, and drops unknown or duplicate numbers", () => {
+  const ctx = host();
+  const parse = vm.runInContext("parseLlmRanking", ctx);
+  const inbox = [{ number: 1 }, { number: 2 }];
+  const text = 'Sure! Here is the ranking:\n```json\n[{"n":1,"s":130,"w":"same topic"},{"n":2,"s":"40"},{"n":2,"s":90,"w":"dup"},{"n":99,"s":100},{"n":"x"}]\n```\nDone.';
+  const r = parse(text, inbox);
+  assert.ok(r);
+  assert.equal(r.get(1).s, 1);
+  assert.equal(r.get(2).s, 0.4);
+  assert.equal(r.get(2).w, "");
+  assert.equal(r.has(99), false);
+  assert.equal(parse("no json here", inbox), null);
+  assert.equal(parse("[{\"n\":99,\"s\":5}]", inbox), null, "only unknown numbers counts as unusable");
+});
+
+test("rerankHash tracks inbox, history, interests and route", () => {
+  const ctx = host();
+  const h = vm.runInContext("rerankHash", ctx);
+  const hist = [{ number: 1, author: "a" }];
+  const inbox = [{ number: 5, title: "t", author: "x", isDraft: false }];
+  const base = h(hist, inbox, "", { provider: "p", model: "m" });
+  assert.equal(h(hist, inbox, "", { provider: "p", model: "m" }), base, "deterministic");
+  assert.notEqual(h(hist, [{ ...inbox[0], title: "t2" }], "", { provider: "p", model: "m" }), base);
+  assert.notEqual(h([{ number: 2, author: "a" }], inbox, "", { provider: "p", model: "m" }), base);
+  assert.notEqual(h(hist, inbox, "topics", { provider: "p", model: "m" }), base);
+  assert.notEqual(h(hist, inbox, "", { provider: "p", model: "other" }), base);
+});
+
+test("model re-rank folds one batched call into the inbox cards, caches by content hash, and never blocks collect", async () => {
+  const ctx = host();
+  Object.assign(ctx, { AbortController });
+  const calls = [];
+  const llm = {
+    async *stream(options) {
+      calls.push(options);
+      const reply = options.messages[0].content[0].text;
+      yield { type: "text-delta", index: 0, text: '[{"n":101,"s":90,"w":"matches your recent work"},{"n":100,"s":10,"w":"unrelated"}' };
+      yield { type: "text-delta", index: 0, text: "]" };
+      yield { type: "finish", reason: { kind: "stop" } };
+    },
+  };
+  ctx.h = { get: (k) => (k === "llm" ? llm : { catalog: async () => ({ default: { provider: "prov", model: "mod" } }) }) };
+  vm.runInContext("hostCtx = h", ctx);
+  relevanceFixture(ctx, Date.now());
+
+  const res = await vm.runInContext('collect("o/r", "me", 30, { relevanceInterests: "review board" })', ctx);
+  // Snapshot returned before the model answered: baseline only.
+  assert.equal(calls.length, 0);
+  assert.equal(res.columns.inbox.find((c) => c.number === 100).relevance.source, "baseline");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(calls.length, 1);
+  const opts = calls[0];
+  assert.equal(opts.provider, "prov");
+  assert.equal(opts.model, "mod");
+  assert.equal(opts.temperature, 0);
+  assert.equal(opts.purpose, "pr-board-relevance");
+  assert.match(opts.system, /strict JSON/);
+  assert.match(opts.messages[0].content[0].text, /#10 Reviewed open by alice/);
+  assert.match(opts.messages[0].content[0].text, /#12 Merged by bob/);
+  assert.match(opts.messages[0].content[0].text, /review board/);
+  assert.match(opts.messages[0].content[0].text, /#100 Inbox from known author — @alice/);
+  const byNum = Object.fromEntries(res.columns.inbox.map((c) => [c.number, c]));
+  assert.equal(byNum[101].relevance.source, "llm");
+  assert.equal(byNum[101].relevance.score, 0.9);
+  assert.equal(byNum[101].relevance.why, "matches your recent work");
+  assert.equal(byNum[100].relevance.source, "llm");
+  assert.equal(byNum[100].relevance.base > 0.5, true, "baseline score is retained alongside the model's");
+  assert.equal(byNum[102].relevance, undefined, "model skipped it; no baseline signal either");
+
+  // Same content again → served from the hash cache, no second call, and the
+  // snapshot already carries the model ranking when collect returns.
+  const res2 = await vm.runInContext('collect("o/r", "me", 30, { relevanceInterests: "review board" })', ctx);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(calls.length, 1);
+  assert.equal(res2.columns.inbox.find((c) => c.number === 101).relevance.source, "llm");
+
+  // Changed inbox → one new call.
+  const search = ctx.search;
+  ctx.search = async (repo, q) => (q.length ? search(repo, q) : [...(await search(repo, q)), { number: 103, title: "New", author: { login: "newbie" }, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }]);
+  vm.runInContext("ghSearch = search", ctx);
+  await vm.runInContext('collect("o/r", "me", 30, { relevanceInterests: "review board" })', ctx);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(calls.length, 2);
+});
+
+test("model failures, garbage output and relevanceModel=off all degrade to the baseline silently", async () => {
+  for (const variant of ["throws", "garbage", "finish-error", "off"]) {
+    const ctx = host();
+    Object.assign(ctx, { AbortController });
+    let calls = 0;
+    const llm = {
+      async *stream() {
+        calls++;
+        if (variant === "throws") throw new Error("provider down");
+        if (variant === "garbage") { yield { type: "text-delta", index: 0, text: "I cannot rank these." }; yield { type: "finish", reason: { kind: "stop" } }; return; }
+        if (variant === "finish-error") { yield { type: "finish", reason: { kind: "error", failure: { message: "rate limited" } } }; return; }
+      },
+    };
+    ctx.h = { get: (k) => (k === "llm" ? llm : { catalog: async () => ({ default: { provider: "prov", model: "mod" } }) }) };
+    vm.runInContext("hostCtx = h", ctx);
+    relevanceFixture(ctx, Date.now());
+    const res = await vm.runInContext(`collect("o/r", "me", 30, { relevanceModel: ${JSON.stringify(variant === "off" ? "off" : "")} })`, ctx);
+    await new Promise((r) => setTimeout(r, 10));
+    const known = res.columns.inbox.find((c) => c.number === 100);
+    assert.equal(known.relevance.source, "baseline", variant);
+    assert.equal(res.columns.inbox.find((c) => c.number === 101).relevance, undefined, variant);
+    assert.equal(calls, variant === "off" ? 0 : 1, variant);
+    assert.equal(res.ok, true, variant);
+  }
+});
+
+test("explicit relevanceModel route wins and an unparseable route skips the model", async () => {
+  const ctx = host();
+  Object.assign(ctx, { AbortController });
+  const seen = [];
+  const llm = { async *stream(o) { seen.push(o.provider + "/" + o.model); yield { type: "text-delta", index: 0, text: "[]" }; yield { type: "finish", reason: { kind: "stop" } }; } };
+  ctx.h = { get: (k) => (k === "llm" ? llm : { catalog: async () => ({ default: { provider: "default", model: "chat" } }) }) };
+  vm.runInContext("hostCtx = h", ctx);
+  relevanceFixture(ctx, Date.now());
+  await vm.runInContext('collect("o/r", "me", 30, { relevanceModel: "zai-coding-cn:glm-5.3-flash" })', ctx);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(seen, ["zai-coding-cn/glm-5.3-flash"]);
+  await vm.runInContext('collect("o/r", "me", 30, { relevanceModel: "no separator here" })', ctx);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(seen.length, 1, "unparseable route never calls the model");
 });

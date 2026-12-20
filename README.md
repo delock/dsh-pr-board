@@ -124,10 +124,12 @@ Then restart the web profile and refresh the page.
    also what generates the session title. With no workspace set (or via the
    per-card **↗** button) cards open GitHub.
 5. Config is shared across devices: account-wide fields (repos, username,
-   review workspace, auto-prompt, inactivity window) sync to the host
-   (`~/.dsh/pr-board.config.json`); each browser keeps only its poll
-   interval. A new device picks the config up on first load; edits converge
-   on every poll.
+    review workspace, auto-prompt, inactivity window, relevance model and
+    topics) sync to the host
+    (`~/.dsh/pr-board.config.json`); each browser keeps only its poll
+    interval (plus per-browser view preferences such as the Inbox filters and
+    the relevance switch). A new device picks the config up on first load;
+    edits converge on every poll.
 
 配置跨设备共享：账号级字段（仓库列表、用户名、review workspace、自动
 prompt、不活跃天数）同步到 host（`~/.dsh/pr-board.config.json`），每个浏览器
@@ -215,6 +217,76 @@ Inbox 列的**列头行**右端、紧跟 "Inbox <n>" 之后有三个分诊控件
 候选池，过滤只在这个池子里收窄，无法捞出池外的 PR。搜索 API 每页最多 100 条，
 所以这个池子正好**一次** search 请求（和原来 40 条池子一样，不额外多花），
 且不需要 GraphQL 详情调用。
+
+## Inbox relevance ranking / Inbox 相关度排序
+
+The **relevance** checkbox in the PR Inbox header (next to `draft`) re-orders
+the Inbox by how likely you are to care about each PR, instead of newest
+first. It is a per-browser switch and **off by default** — nothing changes
+until you tick it. Two layers produce the score shown as a small pill on each
+card (hover for the reason):
+
+1. **Author-affinity heuristic** (always on, zero cost). From the PRs you
+   have recently reviewed or commented on — the same pools the board already
+   fetches — it learns which authors' PRs keep landing on your desk:
+   `affinity = 1 − exp(−0.5 · Σ exp(−days/30))` over their PRs, so three
+   recent PRs by someone rank high, a review from two months ago barely
+   counts, and one prolific contributor cannot crowd out everyone else.
+2. **Model re-rank** (when the DSH host exposes `ctx.llm`). One batched call
+   per repo ranks the whole Inbox at once from titles, authors, your recent
+   review history and the **topics you care about** (Settings → "Topics you
+   care about"). The result is cached by content hash: an unchanged Inbox
+   never re-bills, and a changed one is re-scored once. The cycle never waits
+   for the model — the snapshot ships with heuristic scores and the model's
+   ranking is folded in when it lands (the next poll shows it).
+
+Unscored PRs (no signal at all) sort below the scored ones, newest first among
+themselves. Every failure — no model route, provider error, unparsable reply —
+degrades silently to the heuristic; the board never shows an error for it.
+Settings → **Model for Inbox relevance ranking** takes `provider/model`
+(blank = your default chat model, `off` = heuristic only, no model calls).
+
+Why this design: with one user and ~30–100 labelled PRs a learned ranker would
+overfit, and the heuristic alone cannot tell that "sidebar widget refresh" is
+the same topic as "board column re-render" — so the cheap, explainable
+baseline handles the frequent-author case instantly, and the model handles
+semantics and cold-start authors in one call. You can measure both on your own
+history with the offline backtest:
+
+```bash
+node scripts/backtest-relevance.mjs --repo owner/name --user me --k 20 --verbose
+# add the model arm through a running board host (needs the dsh web launch token):
+node scripts/backtest-relevance.mjs --repo owner/name --user me --llm http://host:3080 --token XXXX
+```
+
+It replays the last `k` PRs you reviewed: the candidate pool is every PR
+created within ±7 days of each, the ranking history is restricted to PRs that
+existed beforehand, and it reports P@10 / hit@10 / MRR plus where the target
+PR landed, for newest-first vs heuristic vs model.
+
+PR Inbox 列头的 **relevance** 复选框（在 `draft` 旁边）会把 Inbox 按"你大概率会
+关注"的程度排序，而不是最新优先。它是浏览器本地开关，**默认关闭**，不勾选时一切
+照旧。勾选后每张卡片会显示一个小的分数 pill（悬停可看原因），分数来自两层：
+
+1. **作者亲和度启发式**（始终开启、零成本）。从你最近 review / 评论过的 PR（看板
+   本来就在拉的那几个池子）学习哪些作者的 PR 总是落到你手上：
+   `亲和度 = 1 − exp(−0.5 · Σ exp(−天数/30))`，三篇近期 PR 的作者会排很高，两个月
+   前的一次 review 几乎不计，单个高产贡献者也不会挤掉所有人。
+2. **模型重排**（当 DSH host 提供 `ctx.llm` 时）。每个 repo 一次批量调用，根据
+   标题、作者、你的近期 review 历史和 **你关注的话题**（设置里的 "Topics you care
+   about"）给整个 Inbox 打分。结果按内容哈希缓存：Inbox 不变就不再花钱，变了才
+   重新打一次分。刷新周期从不等待模型——快照先带着启发式分数返回，模型结果到了
+   再合并进去（下一次轮询就能看到）。
+
+完全没有信号的 PR 排在有分数的之后、彼此之间按最新优先。任何失败——没有模型路由、
+provider 报错、回复无法解析——都静默退回启发式，看板不会为此报错。设置里的
+**Model for Inbox relevance ranking** 填 `provider/model`（留空 = 默认聊天模型，
+`off` = 只用启发式、不调模型）。
+
+为什么这样设计：只有一个用户、几十到一百个带标签的 PR，学习出来的排序器一定
+过拟合；而纯启发式又分不清 "sidebar widget refresh" 和 "board column
+re-render" 是一回事——所以让便宜、可解释的基线即时处理"熟作者"，让模型用一次
+调用处理语义和陌生作者。你可以用自己的历史离线回测两者，命令见上面的英文段落。
 
 ## Update failures / 更新故障
 
