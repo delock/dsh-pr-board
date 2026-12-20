@@ -918,37 +918,68 @@ async function runRerank(llm, route, history, inbox, interests, me) {
   return parseLlmRanking(text, inbox);
 }
 
-// Attach the best available ranking to the inbox cards of a fresh cycle:
-// a cached model ranking when the content hash is unchanged, else the
-// baseline now and the model's answer folded in later.
-function scheduleRerank(cacheKey, me, history, inbox, cfg) {
+// A failed call is remembered against the same content hash so a quota
+// outage (RATE_LIMIT / QUOTA) is not retried every cycle; after this long
+// the unchanged Inbox gets one fresh attempt.
+const RERANK_RETRY_MS = 30 * 60 * 1000;
+
+function rerankErrorText(e) {
+  const code = e && e.code ? String(e.code) + ": " : "";
+  return (code + String((e && e.message) || e || "error")).replace(/\s+/g, " ").slice(0, 160);
+}
+
+// Attach the best available ranking to the inbox cards of a fresh cycle and
+// record the outcome on the snapshot (`out.relevance`): state "off" = no
+// model route or disabled, "pending" = call in flight, "ok" = model ranking
+// applied, "error" = model unavailable and cards keep the heuristic. A
+// cached model ranking is reused while the content hash is unchanged;
+// otherwise the baseline is applied now and the model's answer folded in
+// later — the cycle never waits for it.
+function scheduleRerank(cacheKey, me, history, inbox, cfg, out) {
   baselineRelevance(inbox, history, me, Date.now());
+  const setStatus = (s) => { if (out) out.relevance = s; return s; };
   const llm = hostCtx && hostCtx.get && hostCtx.get("llm");
-  if (!llm || !inbox.length || !history.length) return;
+  if (!llm || !inbox.length || !history.length) return setStatus({ state: "off" });
   const wanted = cfg && cfg.relevanceModel;
-  if (/^off$/i.test(String(wanted || "").trim())) return;
+  if (/^off$/i.test(String(wanted || "").trim())) return setStatus({ state: "off" });
   const interests = (cfg && cfg.relevanceInterests) || "";
   const cached = rerankCache.get(cacheKey);
+  setStatus({ state: "pending" });
   (async () => {
     const route = await resolveLlmRoute(llm, wanted);
-    if (!route) return;
+    if (!route) return setStatus({ state: "off", error: "no model route available" });
     const hash = rerankHash(history, inbox, interests, route);
     if (cached && cached.hash === hash && Date.now() - cached.at < RERANK_TTL_MS) {
-      mergeRerank(inbox, cached.ranking, route.model);
-      return;
+      if (cached.ranking) {
+        mergeRerank(inbox, cached.ranking, route.model);
+        return setStatus({ state: "ok", model: route.model });
+      }
+      if (Date.now() - cached.at < RERANK_RETRY_MS) return setStatus({ state: "error", error: cached.error, model: route.model });
+      rerankCache.delete(cacheKey); // cooldown over: one fresh attempt below
+    } else if (cached && !cached.ranking && cached.hash !== hash) {
+      rerankCache.delete(cacheKey); // content changed: the old failure says nothing
     }
     if (rerankInFlight.has(cacheKey)) return;
     rerankInFlight.add(cacheKey);
     try {
       const ranking = await runRerank(llm, route, history, inbox, interests, me);
-      if (!ranking) return;
+      if (!ranking) {
+        const error = "model returned no usable ranking";
+        rerankCache.set(cacheKey, { hash, at: Date.now(), ranking: null, error });
+        return setStatus({ state: "error", error, model: route.model });
+      }
       rerankCache.set(cacheKey, { hash, at: Date.now(), ranking, model: route.model });
       // The cards are the live objects inside the cached snapshot, so this
       // mutation is what the next poll serves — no second collect needed.
       mergeRerank(inbox, ranking, route.model);
       saveSnapshot();
+      setStatus({ state: "ok", model: route.model });
     } catch (e) {
-      // Silent degradation: optional ranking must never surface on the board.
+      // Silent degradation: the board keeps the heuristic; remember the
+      // failure against this hash so an outage is not re-hit every cycle.
+      const error = rerankErrorText(e);
+      rerankCache.set(cacheKey, { hash, at: Date.now(), ranking: null, error });
+      setStatus({ state: "error", error, model: route.model });
     } finally {
       rerankInFlight.delete(cacheKey);
     }
@@ -1047,7 +1078,7 @@ async function collect(repo, me, days, relevanceCfg) {
   cols.waiting_author.sort((a, b) => b.whenTs - a.whenTs);
   cols.ready_merge.sort((a, b) => b.whenTs - a.whenTs);
   cols.inbox.sort((a, b) => b.whenTs - a.whenTs);
-  scheduleRerank(repo + "#" + me, me, history, cols.inbox, cfg);
+  const relevanceKey = repo + "#" + me;
 
   // ---------------- issues: support-queue view ----------------
   const assignedSet = new Set(issAssigned.map((i) => i.number));
@@ -1116,7 +1147,7 @@ async function collect(repo, me, days, relevanceCfg) {
     }
   }
 
-  return {
+  const out = {
     ok: true,
     repo,
     user: me,
@@ -1139,6 +1170,8 @@ async function collect(repo, me, days, relevanceCfg) {
     warning: detailWarning(details, issueDetails),
     incomplete: { pr: details.failedNumbers || [], issue: issueDetails.failedNumbers || [] },
   };
+  scheduleRerank(relevanceKey, me, history, cols.inbox, cfg, out);
+  return out;
 }
 
 // Rolling refresh: a paced cycle for several repos takes minutes — far longer
@@ -1288,7 +1321,7 @@ async function boardDataMulti(repos, me, fresh, days) {
         try {
           const d = await boardData(repo, me, fresh, days);
           if (!d.ok) return { repo, ok: false, error: d.error, loading: !!d.loading, refreshing: !!d.refreshing, progress: d.progress || null };
-          return { repo, ok: true, refreshing: !!d.refreshing, generatedAt: d.generatedAt, warning: d.warning || "", counts: d.counts, columns: d.columns, issueCounts: d.issueCounts, issueColumns: d.issueColumns };
+          return { repo, ok: true, refreshing: !!d.refreshing, generatedAt: d.generatedAt, warning: d.warning || "", counts: d.counts, columns: d.columns, issueCounts: d.issueCounts, issueColumns: d.issueColumns, relevance: d.relevance || null };
         } catch (e) {
           return { repo, ok: false, error: String((e && e.message) || e) };
         }

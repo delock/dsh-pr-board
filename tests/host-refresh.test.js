@@ -590,6 +590,7 @@ test("baseline relevance ranks known authors by decayed review count and leaves 
   assert.equal(byNum[102].relevance, undefined);
   // Host order is untouched (newest first); sorting is the client's choice.
   assert.deepEqual(plain(res.columns.inbox.map((c) => c.number)), [100, 101, 102]);
+  assert.equal(res.relevance.state, "off", "relevanceModel=off is reported as off");
 });
 
 test("author affinity saturates and decays with time", () => {
@@ -668,6 +669,8 @@ test("model re-rank folds one batched call into the inbox cards, caches by conte
   assert.match(opts.messages[0].content[0].text, /review board/);
   assert.match(opts.messages[0].content[0].text, /#100 Inbox from known author — @alice/);
   const byNum = Object.fromEntries(res.columns.inbox.map((c) => [c.number, c]));
+  assert.equal(res.relevance.state, "ok");
+  assert.equal(res.relevance.model, "mod");
   assert.equal(byNum[101].relevance.source, "llm");
   assert.equal(byNum[101].relevance.score, 0.9);
   assert.equal(byNum[101].relevance.why, "matches your recent work");
@@ -684,6 +687,7 @@ test("model re-rank folds one batched call into the inbox cards, caches by conte
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(calls.length, 1);
   assert.equal(res2.columns.inbox.find((c) => c.number === 101).relevance.source, "llm");
+  assert.equal(res2.relevance.state, "ok", "cached hit reports ok synchronously");
 
   // Changed inbox → one new call.
   const search = ctx.search;
@@ -711,12 +715,26 @@ test("model failures, garbage output and relevanceModel=off all degrade to the b
     vm.runInContext("hostCtx = h", ctx);
     relevanceFixture(ctx, Date.now());
     const res = await vm.runInContext(`collect("o/r", "me", 30, { relevanceModel: ${JSON.stringify(variant === "off" ? "off" : "")} })`, ctx);
+    assert.equal(res.relevance.state, variant === "off" ? "off" : "pending", variant);
     await new Promise((r) => setTimeout(r, 10));
     const known = res.columns.inbox.find((c) => c.number === 100);
     assert.equal(known.relevance.source, "baseline", variant);
     assert.equal(res.columns.inbox.find((c) => c.number === 101).relevance, undefined, variant);
     assert.equal(calls, variant === "off" ? 0 : 1, variant);
     assert.equal(res.ok, true, variant);
+    if (variant !== "off") {
+      assert.equal(res.relevance.state, "error", variant);
+      assert.ok(/provider down|no usable|rate limited/.test(res.relevance.error), variant + " keeps the cause: " + res.relevance.error);
+      assert.equal(res.relevance.model, "mod", variant);
+      // A quota outage must not be retried every cycle: the same content is
+      // served from the remembered failure within the cooldown.
+      const again = await vm.runInContext('collect("o/r", "me", 30, {})', ctx);
+      assert.equal(again.relevance.state, "pending");
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(again.relevance.state, "error", variant);
+      assert.equal(again.relevance.error, res.relevance.error, variant);
+      assert.equal(calls, 1, variant + " — no second provider call");
+    }
   }
 });
 

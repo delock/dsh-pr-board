@@ -246,9 +246,15 @@ card (hover for the reason):
 
 Unscored PRs (no signal at all) sort below the scored ones, newest first among
 themselves. Every failure — no model route, provider error, unparsable reply —
-degrades silently to the heuristic; the board never shows an error for it.
+degrades to the heuristic: the cards keep their author-affinity scores, a
+small **⚠ model** badge in the Inbox header (while relevance sort is on)
+shows the cause on hover, and the failure is remembered against the Inbox's
+content hash for 30 minutes so a rate-limit or quota outage is not re-hit
+every refresh cycle. The board itself never errors over it.
 Settings → **Model for Inbox relevance ranking** takes `provider/model`
 (blank = your default chat model, `off` = heuristic only, no model calls).
+Point it at a cheap model on another provider if you would rather not spend
+your chat plan's quota on ranking.
 
 Why this design: with one user and ~30–100 labelled PRs a learned ranker would
 overfit, and the heuristic alone cannot tell that "sidebar widget refresh" is
@@ -299,9 +305,13 @@ PR Inbox 列头的 **relevance** 复选框（在 `draft` 旁边）会把 Inbox �
    进去（下一次轮询就能看到）。
 
 完全没有信号的 PR 排在有分数的之后、彼此之间按最新优先。任何失败——没有模型路由、
-provider 报错、回复无法解析——都静默退回启发式，看板不会为此报错。设置里的
+provider 报错、回复无法解析——都退回启发式：卡片保留作者亲和度分数，Inbox 列头
+（开着 relevance 时）会出现一个小的 **⚠ model** 标记，悬停看原因；失败会按 Inbox
+内容哈希记 30 分钟，限流/额度用光时不会每个刷新周期都再撞一次。看板本身不会为此
+报错。设置里的
 **Model for Inbox relevance ranking** 填 `provider/model`（留空 = 默认聊天模型，
-`off` = 只用启发式、不调模型）。
+`off` = 只用启发式、不调模型）；不想占用聊天套餐额度的话，可以指向另一个
+provider 上的便宜模型。
 
 为什么这样设计：只有一个用户、几十到一百个带标签的 PR，学习出来的排序器一定
 过拟合；而纯启发式又分不清 "sidebar widget refresh" 和 "board column

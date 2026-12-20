@@ -418,4 +418,17 @@ test("relevance model route and topics ride the host-synced config", () => {
   assert.equal("inbox" in synced, false, "the sort switch itself stays per-browser");
 });
 
+test("the Inbox header warns when the host's model ranking is unavailable, only while relevance sort is on", () => {
+  const { ctx } = harness();
+  ctx.data = good({ repos: [snapshot({ relevance: { state: "error", error: "QUOTA: 5-hour limit reached", model: "zai/glm" } })] });
+  assert.doesNotMatch(ctx.filterBarHtml(), /pbo-rel-warn/, "switch off: no warning noise");
+  ctx.cfg.inbox.relevance = true;
+  const bar = ctx.filterBarHtml();
+  assert.match(bar, /pbo-rel-warn/);
+  assert.match(bar, /⚠ model/);
+  assert.match(bar, /Model ranking unavailable — showing author-affinity scores only\. \(zai\/glm\) QUOTA: 5-hour limit reached/);
+  ctx.data = good({ repos: [snapshot({ relevance: { state: "ok", model: "zai/glm" } })] });
+  assert.doesNotMatch(ctx.filterBarHtml(), /pbo-rel-warn/);
+});
+
 function plain(v) { return JSON.parse(JSON.stringify(v)); }

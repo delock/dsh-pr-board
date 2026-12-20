@@ -127,6 +127,7 @@
 #pr-board-overlay .pbo-rel-mid{background:rgba(252,211,77,.16);color:#fcd34d}
 #pr-board-overlay .pbo-rel-lo{background:rgba(139,148,158,.2);color:#8b949e}
 #pr-board-overlay .pbo-rel-llm{box-shadow:inset 0 0 0 1px rgba(196,181,253,.35)}
+#pr-board-overlay .pbo-rel-warn{flex:none;padding:0 5px;border-radius:6px;font-size:10.5px;font-weight:700;background:rgba(251,191,36,.18);color:#fcd34d;cursor:help;white-space:nowrap}
 #pr-board-overlay .pbo-col-list{display:flex;flex-direction:column;gap:8px;min-width:0}
 #pr-board-overlay .pbo-count .pbo-count-of{opacity:.8}
 #pr-board-overlay .pbo-card{position:relative;padding:8px 10px;border-radius:8px;background:#1c2129;color:#d7dde5;font-size:12px;line-height:1.45;cursor:pointer;border:1px solid transparent;min-width:0}
@@ -1613,8 +1614,14 @@
     var relevance = issue
       ? ""
       : '<label class="pbo-f-check" title="Sort the Inbox by how likely you are to care: author affinity from your recent reviews, refined by a model ranking of titles and your topics. Unscored PRs keep newest-first order below the scored ones."><input type="checkbox" data-inbox-relevance' + (f.relevance ? " checked" : "") + ">relevance</label>";
+    // Host-side model state rides the repo snapshot: a quota outage or a
+    // provider error leaves the heuristic scores in place and shows this hint.
+    var rv = relevanceOn() ? ((repoData(currentRepo()) || {}).relevance || null) : null;
+    var warn = rv && rv.state === "error"
+      ? '<span class="pbo-rel-warn" title="' + esc("Model ranking unavailable — showing author-affinity scores only. " + (rv.model ? "(" + rv.model + ") " : "") + (rv.error || "")) + '">⚠ model</span>'
+      : "";
     var noun = issue ? "issues" : "PRs";
-    return '<div class="pbo-col-filter">' + drafts + relevance +
+    return '<div class="pbo-col-filter">' + drafts + relevance + warn +
       '<input class="pbo-f-input" type="text" data-inbox-author placeholder="@author" value="' + esc(f.author) + '" autocomplete="off" spellcheck="false" title="Only ' + noun + ' by this author (login substring, @ optional)">' +
       '<input class="pbo-f-input" type="text" data-inbox-keyword placeholder="keyword" value="' + esc(f.keyword) + '" autocomplete="off" spellcheck="false" title="Only ' + noun + ' whose title contains this text (or whose number contains it)">' +
       "</div>";
