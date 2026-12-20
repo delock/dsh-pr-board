@@ -673,6 +673,9 @@ test("model re-rank folds one batched call into the inbox cards, caches by conte
   assert.equal(byNum[101].relevance.why, "matches your recent work");
   assert.equal(byNum[100].relevance.source, "llm");
   assert.equal(byNum[100].relevance.base > 0.5, true, "baseline score is retained alongside the model's");
+  assert.equal(byNum[100].relevance.llmScore, 0.1);
+  assert.equal(byNum[100].relevance.score, byNum[100].relevance.base, "final score = max(heuristic, model): a frequent author is not buried by a low model score");
+  assert.equal(byNum[101].relevance.score, 0.9, "...and a new author rises on the model's topic match alone (baseline 0)");
   assert.equal(byNum[102].relevance, undefined, "model skipped it; no baseline signal either");
 
   // Same content again → served from the hash cache, no second call, and the

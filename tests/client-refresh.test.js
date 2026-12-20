@@ -392,14 +392,14 @@ test("PR inbox header carries a relevance switch (off by default, sticky when on
 test("score pills appear on inbox cards only while relevance sort is on and explain their source", () => {
   const { ctx } = harness();
   const card = { repo, kind: "pr", number: 7, title: "x", author: "bob", url: "https://example.com/7", whenTs: 1,
-    relevance: { score: 0.82, why: "same <topic> as #12", source: "llm", base: 0.4, model: "glm" } };
+    relevance: { score: 0.82, llmScore: 0.82, why: "same <topic> as #12", source: "llm", base: 0.4, model: "glm" } };
   assert.doesNotMatch(ctx.cardHtml(card, "inbox"), /pbo-rel/);
   assert.doesNotMatch(ctx.cardHtml(Object.assign({}, card, { relevance: undefined }), "inbox"), /pbo-rel/);
   ctx.cfg.inbox.relevance = true;
   const html = ctx.cardHtml(card, "inbox");
   assert.match(html, /pbo-rel pbo-rel-hi pbo-rel-llm/);
   assert.match(html, /Relevance 82\/100 — same &lt;topic&gt; as #12/);
-  assert.match(html, /Ranked by glm · author-affinity baseline 40/);
+  assert.match(html, /Model glm 82 · author-affinity 40 · final = higher of the two/);
   assert.doesNotMatch(ctx.cardHtml(card, "waiting_me"), /pbo-rel/, "pills are inbox-only");
   const base = ctx.cardHtml(Object.assign({}, card, { relevance: { score: 0.5, why: "", source: "baseline" } }), "inbox");
   assert.match(base, /pbo-rel-mid/);

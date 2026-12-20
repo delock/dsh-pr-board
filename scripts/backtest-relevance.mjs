@@ -46,6 +46,7 @@ const VERBOSE = args.verbose === "true";
 
 const FIELDS = "number,title,author,createdAt,updatedAt,state,closedAt,isDraft";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const log = (...a) => { if (!JSON_OUT) console.error(...a); };
 let lastSearch = 0;
 async function search(qualifiers) {
   // ~1 search per 2.5s: well inside GitHub's ~30/min search quota.
@@ -108,10 +109,10 @@ const commented = await search([`commenter:${user}`, "--sort", "created"]).catch
 if (!reviewed.length) { console.error(`no reviewed PRs by ${user} in ${repo} within ${DAYS} days`); process.exit(1); }
 const targets = reviewed.slice(-K);
 const reviewedSet = new Set(reviewed.map((p) => p.number));
-const log = (...a) => { if (!JSON_OUT) console.error(...a); };
 log(`repo ${repo} · ${reviewed.length} reviewed PRs in ${DAYS}d · replaying the last ${targets.length} · window ±${WINDOW}d`);
 
-const strategies = ["newest", "affinity", ...(LLM ? ["llm"] : [])];
+// blend = mean of heuristic and model scores; max = the larger of the two.
+const strategies = ["newest", "affinity", ...(LLM ? ["llm", "blend", "max"] : [])];
 const sums = Object.fromEntries(strategies.map((s) => [s, { p10: 0, hit: 0, mrr: 0, pct: [] }]));
 const rows = [];
 let coldAffinity = 0, coldLLM = 0;
@@ -140,6 +141,10 @@ for (const e of targets) {
     if (!ranking) coldLLM++;
     for (const c of llm) { const r = ranking && ranking.get(c.number); c.relevance = { score: r ? r.s : (aff.find((x) => x.number === c.number).relevance || { score: 0 }).score, why: r ? r.w : "" }; }
     orders.llm = llm.slice().sort(byRelevance());
+    const baseOf = (n) => { const x = aff.find((c) => c.number === n).relevance; return x ? x.score : 0; };
+    const mix = (f) => llm.map((c) => ({ ...c, relevance: { score: f(baseOf(c.number), c.relevance.score) } })).sort(byRelevance());
+    orders.blend = mix((a, l) => 0.5 * a + 0.5 * l);
+    orders.max = mix((a, l) => Math.max(a, l));
   }
   const row = { target: e.number, title: e.title.slice(0, 60), pool: cards.length, positives: positives.length, history: history.length };
   for (const s of strategies) {

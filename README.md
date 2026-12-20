@@ -235,10 +235,14 @@ card (hover for the reason):
 2. **Model re-rank** (when the DSH host exposes `ctx.llm`). One batched call
    per repo ranks the whole Inbox at once from titles, authors, your recent
    review history and the **topics you care about** (Settings → "Topics you
-   care about"). The result is cached by content hash: an unchanged Inbox
-   never re-bills, and a changed one is re-scored once. The cycle never waits
-   for the model — the snapshot ships with heuristic scores and the model's
-   ranking is folded in when it lands (the next poll shows it).
+   care about"). The final score is the **higher of the two layers**: a
+   frequent author stays near the top even when the model calls the topic
+   "unrelated" (maintainers review docs and CI too), while a first-time
+   contributor rises on topic alone. The model result is cached by content
+   hash: an unchanged Inbox never re-bills, and a changed one is re-scored
+   once. The cycle never waits for the model — the snapshot ships with
+   heuristic scores and the model's ranking is folded in when it lands (the
+   next poll shows it).
 
 Unscored PRs (no signal at all) sort below the scored ones, newest first among
 themselves. Every failure — no model route, provider error, unparsable reply —
@@ -262,7 +266,21 @@ node scripts/backtest-relevance.mjs --repo owner/name --user me --llm http://hos
 It replays the last `k` PRs you reviewed: the candidate pool is every PR
 created within ±7 days of each, the ranking history is restricted to PRs that
 existed beforehand, and it reports P@10 / hit@10 / MRR plus where the target
-PR landed, for newest-first vs heuristic vs model.
+PR landed, for newest-first vs heuristic vs model vs both combined. On
+`deepspeedai/DeepSpeed` (20 windows, ~70 candidates each, 14–19 of them PRs
+the reviewer ended up reviewing):
+
+| strategy | P@10 | hit@10 | MRR | target lands at (median) |
+|---|---|---|---|---|
+| newest (today) | 12% | 65% | 0.400 | 56% |
+| heuristic | 73% | 100% | 0.775 | 18% |
+| model alone | 64–69% | 95–100% | 0.70–0.75 | 36–53% |
+| **max of both** | **74%** | **100%** | 0.775 | **17%** |
+
+The model alone is the weakest here — it buries docs/CI/test PRs the
+reviewer does take, and its output varies a few points between runs — but it
+is what rescues first-time authors the heuristic cannot see, which is why the
+final score takes the larger of the two.
 
 PR Inbox 列头的 **relevance** 复选框（在 `draft` 旁边）会把 Inbox 按"你大概率会
 关注"的程度排序，而不是最新优先。它是浏览器本地开关，**默认关闭**，不勾选时一切
@@ -274,9 +292,11 @@ PR Inbox 列头的 **relevance** 复选框（在 `draft` 旁边）会把 Inbox �
    前的一次 review 几乎不计，单个高产贡献者也不会挤掉所有人。
 2. **模型重排**（当 DSH host 提供 `ctx.llm` 时）。每个 repo 一次批量调用，根据
    标题、作者、你的近期 review 历史和 **你关注的话题**（设置里的 "Topics you care
-   about"）给整个 Inbox 打分。结果按内容哈希缓存：Inbox 不变就不再花钱，变了才
-   重新打一次分。刷新周期从不等待模型——快照先带着启发式分数返回，模型结果到了
-   再合并进去（下一次轮询就能看到）。
+   about"）给整个 Inbox 打分。**最终分数取两层中较高的那个**：熟作者的 PR 即使被
+   模型判成"无关"（maintainer 也会 review 文档和 CI）仍排在前面，而首次贡献者
+   可以仅凭主题上榜。模型结果按内容哈希缓存：Inbox 不变就不再花钱，变了才重新打
+   一次分。刷新周期从不等待模型——快照先带着启发式分数返回，模型结果到了再合并
+   进去（下一次轮询就能看到）。
 
 完全没有信号的 PR 排在有分数的之后、彼此之间按最新优先。任何失败——没有模型路由、
 provider 报错、回复无法解析——都静默退回启发式，看板不会为此报错。设置里的

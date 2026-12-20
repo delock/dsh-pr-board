@@ -1560,7 +1560,8 @@
     var why = r.why ? r.why : "no specific signal";
     var lines = ["Relevance " + pct + "/100 — " + why];
     if (r.source === "llm") {
-      lines.push("Ranked by " + (r.model || "model") + (r.base != null ? " · author-affinity baseline " + Math.round(r.base * 100) : ""));
+      lines.push("Model " + (r.model || "ranking") + " " + Math.round((r.llmScore != null ? r.llmScore : relevanceScore(c)) * 100) +
+        (r.base != null ? " · author-affinity " + Math.round(r.base * 100) : "") + " · final = higher of the two");
     } else {
       lines.push("Author-affinity heuristic (model ranking pending or unavailable)");
     }
