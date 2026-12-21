@@ -767,18 +767,26 @@ test("priorityScore favours recent author activity, urgent reasons, small size a
   const s0 = score(base);
   assert.ok(s0.score >= 60 && s0.score <= 100);
   assert.match(s0.why.join(" | "), /author active 1h ago/);
-  assert.match(s0.why.join(" | "), /small \(120 lines\)/);
+  assert.match(s0.why.join(" | "), /quick to clear · 120 lines whole PR/, "first review: the whole PR is what must be read");
   assert.match(s0.why.join(" | "), /no other maintainer on it yet/);
   // each factor moves the score the right way
   assert.ok(score({ ...base, lastActionTs: nowMs - 3 * 86400000 }).score < s0.score, "stale author activity lowers it");
   assert.ok(score({ ...base, reason: "re-request" }).score > s0.score, "re-request is more urgent");
   assert.ok(score({ ...base, reason: "new-commits-after-approve" }).score < s0.score, "post-approval commits are less urgent");
   assert.ok(score({ ...base, lines: 2000 }).score < s0.score, "large PRs drop");
+  // Clearing power dominates: a tiny increment after my last review beats a
+  // fresh author ping on a PR I must read in full.
+  const tinyDelta = score({ ...base, lines: 2000, linesToRead: 8, lastActionTs: nowMs - 3 * 86400000 });
+  const freshBigPing = score({ ...base, lines: 2000, linesToRead: 2000, lastActionTs: nowMs - 3600000 });
+  assert.ok(tinyDelta.score > freshBigPing.score, `8 lines to re-approve (${tinyDelta.score}) outranks a hot 2000-line first review (${freshBigPing.score})`);
+  assert.match(tinyDelta.why.join(" | "), /quick to clear · 8 lines since your last review/);
+  assert.equal(score({ ...base, lines: null, linesToRead: null }).parts.clearable, 0.5, "unknown size is neutral");
+  assert.equal(score({ ...base, lines: 300, linesToRead: null }).linesToRead, 300, "unknown increment falls back to the whole PR");
   assert.ok(score({ ...base, othersEngaged: true }).score < s0.score, "another maintainer on it lowers it");
   assert.ok(score({ ...base, ci: "FAILURE" }).score < s0.score);
   assert.ok(score({ ...base, mergeable: "CONFLICTING" }).score < s0.score);
   assert.ok(score({ ...base, isDraft: true }).score < s0.score);
-  assert.equal(score({ ...base, lines: null }).parts.small, 0.5, "unknown size is neutral");
+
   assert.match(score({ ...base, ci: "FAILURE", mergeable: "CONFLICTING" }).why.join(" | "), /CI red.*conflicts/);
   assert.doesNotMatch(score({ ...base, lastActionTs: 0 }).why.join(" | "), /author active/, "no last action → no activity claim");
 });
@@ -799,7 +807,8 @@ test("collect scores waiting_on_me cards only, with size, CI and other-maintaine
       commits: { nodes: [{ commit: { committedDate: now, statusCheckRollup: { state: "SUCCESS" } } }] } },
     { number: 11, state: "OPEN", title: "contested big red", author: { login: "bob" }, createdAt: earlier, updatedAt: now, isDraft: false, mergeable: "CONFLICTING", changedFiles: 9, additions: 900, deletions: 200,
       reviews: { nodes: [{ author: { login: "me" }, state: "CHANGES_REQUESTED", submittedAt: earlier, comments: { nodes: [] } }, { author: { login: "carol" }, state: "CHANGES_REQUESTED", submittedAt: now, comments: { nodes: [] } }] },
-      comments: { nodes: [] }, commits: { nodes: [{ commit: { committedDate: now, statusCheckRollup: { state: "FAILURE" } } }] } },
+      comments: { nodes: [] }, commits: { nodes: [{ commit: { committedDate: now, statusCheckRollup: { state: "FAILURE" } } }] },
+      commitSizes: { nodes: [{ commit: { committedDate: "2026-01-01T00:00:00Z", additions: 500, deletions: 150 } }, { commit: { committedDate: now, additions: 12, deletions: 3 } }] } },
   ], { failedNumbers: [], warnings: [] });
   ctx.issueDetails = async () => Object.assign([], { failedNumbers: [], warnings: [] });
   ctx.authorFetch = async () => new Map();
@@ -814,7 +823,8 @@ test("collect scores waiting_on_me cards only, with size, CI and other-maintaine
   assert.equal(byNum[11].priority.parts.solo, 0, "carol reviewed after my last action");
   assert.match(byNum[11].priority.why.join(" | "), /CI red/);
   assert.match(byNum[11].priority.why.join(" | "), /conflicts/);
-  assert.match(byNum[11].priority.why.join(" | "), /large \(1100 lines\)/);
+  assert.equal(byNum[11].priority.linesToRead, 15, "I requested changes earlier; only the 15 lines pushed since then count");
+  assert.equal(byNum[10].priority.linesToRead, 35, "no action of mine yet on #10 → whole PR (35 lines)");
   assert.equal(byNum[10].priority.parts.solo, 1);
   for (const col of ["waiting_author", "ready_merge", "inbox", "merged"]) for (const c of res.columns[col]) assert.equal(c.priority, undefined, col + " cards carry no priority");
 });
@@ -837,4 +847,16 @@ test("othersEngagedSince ignores the author and bots and only counts maintainer 
   assert.equal(f(d, "me"), true, "a maintainer comment after my action counts");
   d.reviews.nodes[1].comments.nodes.push({ author: { login: "me" }, createdAt: "2026-01-07T00:00:00Z" });
   assert.equal(f(d, "me"), false, "my later thread reply moves my last action past dave's comment");
+});
+
+test("linesSince sums commits pushed after a timestamp and reports null without a commit list", () => {
+  const ctx = host();
+  const f = vm.runInContext("linesSince", ctx);
+  const sizes = { nodes: [{ commit: { committedDate: "2026-01-01T00:00:00Z", additions: 10, deletions: 5 } }, { commit: { committedDate: "2026-01-03T00:00:00Z", additions: 2, deletions: 1 } }] };
+  assert.equal(f(sizes, Date.parse("2026-01-02T00:00:00Z")), 3);
+  assert.equal(f(sizes, Date.parse("2026-01-04T00:00:00Z")), 0, "nothing new since → zero lines to read");
+  assert.equal(f(sizes, 0), 18);
+  assert.equal(f(undefined, 0), null);
+  assert.equal(f({ nodes: [] }, 0), null);
+  assert.equal(f({ nodes: [{ commit: { committedDate: "garbage", additions: 1, deletions: 1 } }] }, 0), null, "unparseable dates do not count as new commits");
 });

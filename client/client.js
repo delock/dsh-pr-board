@@ -1766,7 +1766,7 @@
   var SORT_HELP = {
     new: "Newest activity first (click: oldest first)",
     old: "Oldest activity first (click: newest first, or priority on Waiting on me)",
-    priority: "Priority: author activity, reason urgency, size, whether another maintainer is on it, CI/conflict/draft gates (click: newest first)"
+    priority: "Priority: what it takes to clear the item (lines since your last review, CI, mergeable), author activity, reason, whether another maintainer is on it (click: newest first)"
   };
   function sortDir(key) {
     var d = (cfg.sort && cfg.sort[key]) || "new";
@@ -1794,8 +1794,8 @@
     var tier = pct >= 70 ? "hi" : (pct >= 45 ? "mid" : "lo");
     var parts = p.parts || {};
     var lines = ["Priority " + pct + "/100"].concat(p.why || []);
-    lines.push("activity " + Math.round((parts.activity || 0) * 100) + " · urgency " + Math.round((parts.urgency || 0) * 100) +
-      " · small " + Math.round((parts.small || 0) * 100) + " · solo " + Math.round((parts.solo || 0) * 100) +
+    lines.push("clearable " + Math.round((parts.clearable || 0) * 100) + " · activity " + Math.round((parts.activity || 0) * 100) +
+      " · urgency " + Math.round((parts.urgency || 0) * 100) + " · solo " + Math.round((parts.solo || 0) * 100) +
       ((parts.gate || 1) < 1 ? " · gate ×" + parts.gate : ""));
     return '<span class="pbo-rel pbo-rel-' + tier + ' pbo-pri" title="' + esc(lines.join("\n")) + '"><i></i>' + pct + "</span>";
   }

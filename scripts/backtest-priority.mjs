@@ -206,7 +206,7 @@ const conc = (key) => {
 const neg = (key) => { const r = conc(key); return { c: 1 - r.c, n: r.n }; };
 // The shipped formula (lib/priority.js) scored on the same pairs, without the
 // CI/mergeable/draft gates the backtest cannot see.
-const product = (row, T) => priorityScore({ reason: row.reason, lastActionTs: T - row.lastActivity, nowMs: T, lines: row.size, othersEngaged: !!row.othersEngaged, ci: "SUCCESS", mergeable: "MERGEABLE", isDraft: false }).score;
+const product = (row, T) => priorityScore({ reason: row.reason, lastActionTs: T - row.lastActivity, nowMs: T, lines: row.size, linesToRead: row.increment, othersEngaged: !!row.othersEngaged, ci: "SUCCESS", mergeable: "MERGEABLE", isDraft: false }).score;
 let ps = 0, pn = 0;
 for (const p of pairs) { const d = product(p.first, p.T) - product(p.second, p.T); if (d === 0) continue; pn++; if (d > 0) ps++; }
 const criteria = [

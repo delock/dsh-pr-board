@@ -319,44 +319,60 @@ re-render" 是一回事——所以让便宜、可解释的基线即时处理"�
 调用处理语义和陌生作者。你可以用自己的历史离线回测两者，命令见上面的英文段落。
 
 ## Waiting-on-me priority / "等我行动"优先级
-+
-+The **Waiting on me** sort button cycles new→old → old→new → **★ priority**.
-+In priority mode each card carries a 0–100 pill (hover for the reasons and
-+the four components). The weights were set by replaying the reviewer's real
-+handling order — every pair of PRs that were waiting at the same time, and
-+which one got handled first (`scripts/backtest-priority.mjs`):
-+
-+| signal | agreement with the real order |
-+|---|---|
-+| author active recently (last push/comment) | 74% |
-+| no other maintainer has engaged since my last action | 76% |
-+| reason urgency (re-request > author replied > review requested > new commits after approval) | 70% |
-+| small total size | 62% |
-+| author affinity | 51% (coin flip) |
-+| longest-waiting first (FIFO) | **27%** |
-+
-+So `priority = 0.40·activity + 0.25·urgency + 0.20·small + 0.15·solo`, then
-+× 0.6 for CI red or conflicts and × 0.5 for drafts. Waiting time is
-+deliberately not a main term: the long-waiting items were the *stuck* ones,
-+not the preferred ones (the backtest cannot see historical CI/mergeable
-+state, which is exactly what the gates cover). The shipped formula scores
-+76% on the same pairs versus 74% for today's newest-first order — a
-+refinement, not a revolution; the column's current order was already the
-+best single rule for this reviewer.
-+
-+**等我行动**列的排序按钮在 new→old → old→new → **★ priority** 之间循环。
-+priority 模式下每张卡片显示 0–100 的分数 pill（悬停看理由和四个分项）。权重来自
-+对你真实处理顺序的回放——同一时刻都在等你的任意两个 PR，实际先处理了哪个
-+（`scripts/backtest-priority.mjs`）：
-+作者近期有动作 74%、没有其他 maintainer 介入 76%、reason 紧迫度 70%、体积小 62%、
-+作者亲和度 51%（抛硬币）、FIFO 只有 **27%**。
-+所以 `priority = 0.40·activity + 0.25·urgency + 0.20·small + 0.15·solo`，
-+再对 CI 红/冲突 ×0.6、draft ×0.5。刻意不把等待时长当主项：等得久的是"卡住的"
-+而不是"想先看的"（回测看不到历史 CI/mergeable 状态，门槛就是补这块）。同一批
-+比较上，上线公式 76%，现在的最新优先 74%——是修正，不是革命；这一列现有的顺序
-+本来就已经是这位 reviewer 最好的单一规则。
-+
-+## Update failures / 更新故障
+
+The **Waiting on me** sort button cycles new→old → old→new → **★ priority**.
+In priority mode each card carries a 0–100 pill (hover for the reasons and
+the components).
+
+The governing rule is **shrink the column**: an action that removes an item
+from "Waiting on me" is worth more than answering the loudest ping, because a
+shorter queue is what buys back focus. So the main term is what it takes to
+clear the item — the lines pushed **since my last review** (recent commit
+sizes ride the existing batched details query; the first review reads the
+whole PR), CI green, mergeable, not draft — and the social signals are
+secondary:
+
+```
+priority = 0.45·clearable + 0.20·activity + 0.15·urgency + 0.20·solo
+           × 0.6 (CI red | conflicting) × 0.5 (draft) × 0.85 (CI pending)
+```
+
+`clearable` = 1 − log(lines to read)/log(1500); `activity` = exp(−hours
+since the author's last push/comment / 36); `urgency` = re-request 1.0,
+author replied 0.85, review requested 0.55, new commits after approval 0.3;
+`solo` = no other maintainer has reviewed since my last action (they may
+clear it without me). Waiting time is deliberately not a term.
+
+How this relates to past behaviour: `scripts/backtest-priority.mjs` replays
+every pair of PRs that were waiting at the same time and which one got
+handled first (2808 pairs on deepspeedai/DeepSpeed). The reviewer's *past*
+order tracked the author's recent activity (74%), no other maintainer
+engaged (76%), reason urgency (70%) and small size (62%) — and was strongly
+anti-FIFO (27%: long-waiting items were the stuck ones). A formula
+mirroring that history scores 76%; the clearable-first formula above scores
+64% against it. That gap is intentional: it encodes the chosen policy
+(clear the deck first) rather than the reactive pattern, while keeping
+activity, urgency and solo ownership as secondary terms. Flip the weights
+in `lib/priority.js` (`W`) if you would rather follow the historical order.
+
+**等我行动**列的排序按钮在 new→old → old→new → **★ priority** 之间循环。
+priority 模式下每张卡片显示 0–100 的分数 pill（悬停看理由和分项）。
+
+指导原则是**把这一列变短**：能把一项从"等我行动"里拿掉的动作，比回应最响的
+催促更值钱，因为更短的队列才能换回 focus。所以主项是"清掉它要花什么"——
+**我上次 review 之后**推了多少行（最近 commit 的行数搭现有的批量详情查询一起拉；
+首次 review 看整个 PR）、CI 绿、可合并、非 draft——社交信号退为次项（公式见上）。
+`solo` 指"我上次动作之后没有其他 maintainer review 过"（他们可能会替我清掉）。
+刻意不把等待时长当作一项。
+
+和历史行为的关系：回测回放所有"同一时刻都在等你"的 PR 对（2808 对），
+*过去*的顺序主要跟随作者近期活跃度（74%）、没有其他 maintainer 介入（76%）、
+reason 紧迫度（70%）和体积小（62%），并且强烈 anti-FIFO（27%）。照搬历史的公式
+能到 76%，上面的 clearable-first 公式对历史只有 64%——这个差距是有意的：它编码
+的是"先清场"这条选定策略，而不是过去的反应式习惯；想改回跟随历史顺序，
+改 `lib/priority.js` 里的 `W` 即可。
+
+## Update failures / 更新故障
 
 A GraphQL error in one PR's review timeline no longer discards the entire
 repository update. Healthy cards and Inbox still refresh; the affected PR is

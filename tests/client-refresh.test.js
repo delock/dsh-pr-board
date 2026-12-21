@@ -452,9 +452,9 @@ test("Waiting on me cycles new → old → priority; other sortable columns only
 test("priority mode orders Waiting on me by score (then recency), shows the pill with reasons, and leaves other modes alone", () => {
   const { ctx, nodes } = harness();
   const cards = [
-    { number: 1, title: "stale but scored", author: "a", whenTs: 10, priority: { score: 80, parts: { activity: 0.9, urgency: 1, small: 0.8, solo: 1, gate: 1 }, why: ["author active 1h ago", "re-requested after changes"] } },
+    { number: 1, title: "stale but scored", author: "a", whenTs: 10, priority: { score: 80, parts: { clearable: 0.9, activity: 0.9, urgency: 1, solo: 1, gate: 1 }, why: ["quick to clear · 12 lines since your last review", "re-requested after changes"] } },
     { number: 2, title: "fresh unscored", author: "b", whenTs: 90 },
-    { number: 3, title: "mid", author: "c", whenTs: 50, priority: { score: 45, parts: { activity: 0.3, urgency: 0.5, small: 0.5, solo: 0, gate: 0.6 }, why: ["CI red"] } },
+    { number: 3, title: "mid", author: "c", whenTs: 50, priority: { score: 45, parts: { clearable: 0.5, activity: 0.3, urgency: 0.5, solo: 0, gate: 0.6 }, why: ["CI red"] } },
   ];
   const cmp = ctx.sortCompare("priority");
   assert.deepEqual(plain([cards[2], cards[1], cards[0]].sort(cmp).map((c) => c.number)), [1, 3, 2], "score desc, unscored last");
@@ -466,7 +466,7 @@ test("priority mode orders Waiting on me by score (then recency), shows the pill
   const html = nodes["pbo-body"].innerHTML;
   assert.match(html, /★ priority/);
   assert.match(html, /pbo-pri pbo-rel-hi|pbo-rel pbo-rel-hi pbo-pri/);
-  assert.match(html, /Priority 80\/100\nauthor active 1h ago\nre-requested after changes\nactivity 90 · urgency 100 · small 80 · solo 100/);
+  assert.match(html, /Priority 80\/100\nquick to clear · 12 lines since your last review\nre-requested after changes\nclearable 90 · activity 90 · urgency 100 · solo 100/);
   assert.match(html, /gate ×0.6/);
   assert.ok(html.indexOf("stale but scored") < html.indexOf("mid") && html.indexOf("mid") < html.indexOf("fresh unscored"), "rendered in priority order");
   ctx.cfg.sort = { waiting_me: "new" };

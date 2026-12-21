@@ -29,7 +29,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { readFile, writeFile } from "node:fs/promises";
 import { baselineRelevance, buildRerankPrompt, parseLlmRanking, mergeRerank, rerankHash, RERANK_TTL_MS, RERANK_TIMEOUT_MS, RERANK_MAX_TOKENS } from "./lib/relevance.js";
-import { priorityScore } from "./lib/priority.js";
+import { priorityScore, linesSince } from "./lib/priority.js";
 
 export const name = "pr-board";
 export const inject = ["webServer"];
@@ -272,6 +272,10 @@ const DETAIL_FIELDS = [
   "changedFiles additions deletions",
   "reviewDecision mergeable isInMergeQueue mergeStateStatus autoMergeRequest { enabledAt }",
   "commits(last:1) { nodes { commit { committedDate statusCheckRollup { state } } } }",
+  // Recent commit sizes ride the same batched query (25 PRs × 8 commits is
+  // far inside GitHub's node budget): they measure how much was pushed since
+  // my last review, i.e. what it takes to clear the item (lib/priority.js).
+  "commitSizes: commits(last:8) { nodes { commit { committedDate additions deletions } } }",
   "reviews(last:8) { nodes { author { login } state submittedAt comments(last:5) { nodes { author { login } createdAt body } } } }",
   "comments(last:8) { nodes { author { login } createdAt body } }",
 ].join("\n");
@@ -810,6 +814,19 @@ function buildAuthorActivity(profile, itemStats, nowMs) {
   };
 }
 
+// When I last acted on this PR (review, thread reply, or comment); 0 if never.
+function myLastActionTs(d, me) {
+  let myLast = 0;
+  const note = (who, at) => { if (who === me && at) myLast = Math.max(myLast, at); };
+  for (const rv of (d.reviews && d.reviews.nodes) || []) {
+    if (!rv) continue;
+    note(rv.author && rv.author.login, ts(rv.submittedAt));
+    for (const rc of (rv.comments && rv.comments.nodes) || []) if (rc) note(rc.author && rc.author.login, ts(rc.createdAt));
+  }
+  for (const cm of (d.comments && d.comments.nodes) || []) if (cm) note(cm.author && cm.author.login, ts(cm.createdAt));
+  return myLast;
+}
+
 // True when a maintainer other than me (and not the author) reviewed or
 // commented after my last action — the PR is in someone else's hands too.
 function othersEngagedSince(d, me) {
@@ -1086,9 +1103,14 @@ async function collect(repo, me, days, relevanceCfg) {
     // "Which waiting PR first" (lib/priority.js): the author's last action is
     // exactly `whenTs` for this state, so the score rides the same fields.
     if (verdict.state === "waiting_me") {
+      const total = typeof c.additions === "number" && typeof c.deletions === "number" ? c.additions + c.deletions : null;
+      const myLast = myLastActionTs(d, me);
+      // What it takes to clear the item: the lines pushed since my last
+      // review when I have one, otherwise the whole PR.
+      const linesToRead = myLast > 0 ? linesSince(d.commitSizes, myLast) : total;
       c.priority = priorityScore({
         reason: verdict.reason, lastActionTs: whenTs, nowMs: Date.now(),
-        lines: typeof c.additions === "number" && typeof c.deletions === "number" ? c.additions + c.deletions : null,
+        lines: total, linesToRead,
         othersEngaged: othersEngagedSince(d, me), ci: c.ci, mergeable: d.mergeable, isDraft: d.isDraft,
       });
     }
